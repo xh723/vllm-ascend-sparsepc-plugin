@@ -40,7 +40,7 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY": lambda: os.getenv(
         "VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY", "fixed_interval"
     ),
-    # Byte budget (GB) for the GDN recurrent-state checkpoint store.
+    # CPU budget (GiB) for the GDN checkpoint store in each worker.
     "VLLM_ASCEND_SPARSE_PREFIX_CACHE_BUDGET_GB": lambda: float(
         os.getenv("VLLM_ASCEND_SPARSE_PREFIX_CACHE_BUDGET_GB", "1.0")
     ),
@@ -61,7 +61,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_SPARSE_PREFIX_CACHE_LAPLACE_ALPHA": lambda: float(
         os.getenv("VLLM_ASCEND_SPARSE_PREFIX_CACHE_LAPLACE_ALPHA", "1.0")
     ),
-    # Block size (tokens) that checkpoint positions are clipped down to.
+    # Block size used by the standalone placement helper. The live integration
+    # derives alignment from the engine's KV cache specs.
     "VLLM_ASCEND_SPARSE_PREFIX_CACHE_KERNEL_BLOCK_SIZE": lambda: int(
         os.getenv("VLLM_ASCEND_SPARSE_PREFIX_CACHE_KERNEL_BLOCK_SIZE", "16")
     ),
@@ -70,8 +71,7 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_SPARSE_PREFIX_CACHE_CHECKPOINT_INTERVAL": lambda: int(
         os.getenv("VLLM_ASCEND_SPARSE_PREFIX_CACHE_CHECKPOINT_INTERVAL", "256")
     ),
-    # Number of overlap-depth observations (cache hits) to accumulate before
-    # solving the DP once and freezing the hist_exp_decay placement.
+    # Number of lookup observations before the first hist_exp_decay solve.
     "VLLM_ASCEND_SPARSE_PREFIX_CACHE_WARMUP_REQUESTS": lambda: int(
         os.getenv("VLLM_ASCEND_SPARSE_PREFIX_CACHE_WARMUP_REQUESTS", "100")
     ),

@@ -82,6 +82,8 @@ def capture_checkpoint_state(
     block_ids: list[int],
     src_block_idx: int,
     state_copy_funcs: StateCopyFuncs,
+    *,
+    device: str | None = None,
 ) -> tuple[dict[int, "torch.Tensor"], dict[int, "torch.Tensor"]]:
     """Extract ``(recurrent_states, conv_states)`` at ``src_block_idx``.
 
@@ -96,12 +98,16 @@ def capture_checkpoint_state(
     for layer_idx, (conv_state, ssm_state) in kv_caches_by_layer.items():
         conv_spec = conv_func(conv_state, block_ids, src_block_idx, 1)
         temporal_spec = temporal_func(ssm_state, block_ids, src_block_idx, 1)
-        conv[layer_idx] = _view_from_spec(
+        conv_view = _view_from_spec(
             conv_state, conv_spec.start_addr, conv_spec.num_elements
-        ).clone()
-        recurrent[layer_idx] = _view_from_spec(
+        )
+        recurrent_view = _view_from_spec(
             ssm_state, temporal_spec.start_addr, temporal_spec.num_elements
-        ).clone()
+        )
+        conv[layer_idx] = conv_view.clone() if device is None else conv_view.to(device, copy=True)
+        recurrent[layer_idx] = (
+            recurrent_view.clone() if device is None else recurrent_view.to(device, copy=True)
+        )
     return recurrent, conv
 
 

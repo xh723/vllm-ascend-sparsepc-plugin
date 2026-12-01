@@ -14,45 +14,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Monkey-patch vllm-ascend to activate sparse prefix caching.
-
-This module contains no algorithm logic; it only wires the plugin's
-self-contained implementation into vllm-ascend's runtime classes. Everything is
-applied idempotently, so ``apply()`` may be called more than once without
-double-wrapping.
-
-Three integration points are patched:
-
-1. ``AscendHybridKVCacheCoordinator`` (``patch_kv_cache_coordinator.py``)
-   — resolve sparse Mamba hits and drive the DP-optimal placement.
-2. ``NPUModelRunner`` (``model_runner_v1.py``)
-   — capture recurrent-state checkpoints after a prefill and restore them
-   before a recompute prefill.
-3. ``AscendWorkerProc`` / ``WorkerProc`` (``patch_multiproc_executor.py``)
-   — hand the cross-process Manager proxy to TP workers.
-
-The plugin targets a *pristine* vllm-ascend (one without any sparse-prefix-cache
-code). If vllm-ascend already contains that code, do not install this plugin: the
-patches would double-apply.
-"""
+"""Wire sparse GDN checkpoints into vLLM Ascend 0.23.0."""
 
 from __future__ import annotations
 
 import logging
-from typing import Any
+from collections import Counter
+from functools import wraps
 
 from vllm_ascend_sparse_pc import envs
+from vllm_ascend_sparse_pc.runtime import (
+    CheckpointKey,
+    SparseCacheScheduler,
+    SparseCacheWorker,
+)
 
 logger = logging.getLogger(__name__)
-
-# Names of the integration points that have been applied in this process.
-# ``apply()`` uses this to stay idempotent while still applying each patch
-# independently, so a process-specific import failure does not block the others.
 _APPLIED: set[str] = set()
-
-
-def _is_enabled() -> bool:
-    return bool(envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED)
 
 
 def _preimport_ascend_ops() -> None:
@@ -92,614 +70,221 @@ def _preimport_ascend_ops() -> None:
             exc,
         )
 
-
-# ---------------------------------------------------------------------------
-# 1. KV-cache coordinator
-# ---------------------------------------------------------------------------
-def _resolve_sparse_mamba_hit(overlap_depth: int) -> int | None:
-    """Resolve the sparse recurrent-state hit length for a Mamba group.
-
-    Returns ``None`` when sparse prefix caching is disabled (the caller falls
-    back to the dense Mamba block pool); otherwise returns the nearest
-    checkpoint position ``C <= overlap_depth`` (``0`` when no checkpoint is
-    placed for this prefix length).
-    """
-    from vllm_ascend_sparse_pc.coordinator import get_checkpoint_positions
-
-    if not envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED:
-        return None
-    positions = get_checkpoint_positions(overlap_depth)
-    return positions[-1] if positions else 0
-
-
-def _patch_kv_cache_coordinator() -> None:
-    from vllm.logger import logger
-    from vllm.v1.core.kv_cache_utils import (
-        BlockHash,
-        BlockHashList,
-        BlockHashListWithBlockSize,
-        KVCacheBlock,
-    )
-    from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        KVCacheSpec,
-        MambaSpec,
+def _patch_scheduler() -> None:
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+    from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
+        AscendHybridKVCacheCoordinator,
     )
 
-    from vllm_ascend.patch.platform import patch_kv_cache_coordinator as mod
-    from vllm_ascend_sparse_pc.shared import (
-        init_sparse_shared_state,
-        publish_sparse_positions,
-    )
-    from vllm_ascend_sparse_pc.strategies import HistogramTracker
+    original_init = Scheduler.__init__
 
-    cls = mod.AscendHybridKVCacheCoordinator
-
-    # --- __init__: add sparse state after the original init completes ---
-    orig_init = cls.__init__
-
-    def patched_init(self, *args: Any, **kwargs: Any) -> None:
-        orig_init(self, *args, **kwargs)
-        self._sparse_tracker = None
-        self._sparse_solved = False
-        self._sparse_warmup_requests = 0
-        self._sparse_block_size = 0
-        self._init_sparse_hist_tracker()
-
-    cls.__init__ = patched_init
-
-    # --- placement state / histogram ---
-    def _init_sparse_hist_tracker(self) -> None:
-        if not envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED:
+    @wraps(original_init)
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        coordinator = self.kv_cache_manager.coordinator
+        if not isinstance(coordinator, AscendHybridKVCacheCoordinator):
             return
-        if envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY != "hist_exp_decay":
-            return
-
-        # Create the Manager proxy in this (EngineCore) process; workers
-        # re-attach it via process_kwargs (see patch_multiproc_executor.py).
-        init_sparse_shared_state()
-
-        self._sparse_tracker = HistogramTracker(
-            max_len=self.max_model_len,
-            budget=int(envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_NUM_CHECKPOINTS),
-            mode="frozen",
-            gamma=float(envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_GAMMA),
-            replan_interval=int(
-                envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_REPLAN_INTERVAL
-            ),
-            alpha=float(envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_LAPLACE_ALPHA),
-            bin_size=int(envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_BIN_SIZE),
-            # Prefix-consistent backtracking: solve once and freeze a fixed set
-            # of positions so capture (worker) and resolve (coordinator) agree
-            # across processes with zero per-prefix bookkeeping.
-            adaptive_backtrack=False,
-            attn_weight=float(
-                envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_RECOMPUTE_ATTN_WEIGHT
-            ),
-        )
-        self._sparse_warmup_requests = int(
-            envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_WARMUP_REQUESTS
-        )
-        self._sparse_block_size = int(
-            envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_KERNEL_BLOCK_SIZE
-        )
-
-    def _observe_sparse_hit(self, overlap_depth: int) -> None:
-        tracker = self._sparse_tracker
-        if tracker is None or self._sparse_solved:
-            return
-        tracker.observe(overlap_depth)
-        if tracker.n_obs < self._sparse_warmup_requests:
-            return
-        import numpy as np
-
-        nz = np.argwhere(tracker.counts > 0)
-        n_active = len(nz)
-        max_bin = int(nz.max()) if n_active else 0
-        logger.info(
-            "Sparse prefix cache: warmup complete (%d observations, "
-            "%d non-empty bins, max overlap depth %d tokens).",
-            tracker.n_obs,
-            n_active,
-            max_bin * tracker.bin_size,
-        )
-        import time
-
-        t_solve = time.perf_counter()
-        tracker.solve()
-        t_solve = time.perf_counter() - t_solve
-        self._sparse_solved = True
-        fixed = tracker._fixed_positions
-        t_clip = time.perf_counter()
-        positions = self._clip_sparse_positions(fixed) if fixed else []
-        t_clip = time.perf_counter() - t_clip
-        if not positions:
-            # Degenerate/empty histogram: keep the fixed_interval warmup
-            # fallback rather than publishing an empty placement.
-            logger.warning(
-                "Sparse prefix cache: DP solve produced no usable checkpoint "
-                "positions; keeping the fixed_interval warmup placement."
-            )
-            return
-        t_publish = time.perf_counter()
-        publish_sparse_positions(positions)
-        t_publish = time.perf_counter() - t_publish
-        logger.info(
-            "Sparse prefix cache: solved DP placement after %d observations "
-            "(%d checkpoints: %s; solve=%.3fs clip=%.3fs publish=%.3fs).",
-            tracker.n_obs,
-            len(positions),
-            positions,
-            t_solve,
-            t_clip,
-            t_publish,
-        )
-
-    def _clip_sparse_positions(self, positions: list[int]) -> list[int]:
-        clipped: list[int] = []
-        for pos in positions:
-            c = (pos // self._sparse_block_size) * self._sparse_block_size
-            if c <= 0 or c in clipped:
-                continue
-            clipped.append(c)
-        return sorted(clipped)
-
-    cls._init_sparse_hist_tracker = _init_sparse_hist_tracker
-    cls._observe_sparse_hit = _observe_sparse_hit
-    cls._clip_sparse_positions = _clip_sparse_positions
-
-    # --- find_longest_cache_hit: full wrap with the sparse Mamba branch ---
-    def find_longest_cache_hit(
-        self,
-        block_hashes: list[BlockHash],
-        max_cache_hit_length: int,
-    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
-        def _get_block_hashes(kv_cache_spec: KVCacheSpec) -> BlockHashList:
-            target_block_size = kv_cache_spec.block_size
-            if (
-                not isinstance(kv_cache_spec, MambaSpec)
-                and self.dcp_world_size * self.pcp_world_size > 1
-            ):
-                target_block_size *= self.dcp_world_size * self.pcp_world_size
-            if target_block_size == self.hash_block_size:
-                return block_hashes
-            return BlockHashListWithBlockSize(
-                block_hashes, self.hash_block_size, target_block_size
-            )
-
-        num_groups = len(self.kv_cache_config.kv_cache_groups)
-        hit_length = max_cache_hit_length
-        hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * num_groups
-
-        is_simple_hybrid = len(self.attention_groups) == 2 and isinstance(
-            self.attention_groups[0][0], FullAttentionSpec
-        )
-
-        eagle_verified: set[int] = set()
-
-        while True:
-            curr_hit_length = hit_length
-            for idx, (spec, group_ids, manager_cls) in enumerate(
-                self.attention_groups
-            ):
-                # SPARSE-PREFIX-CACHE: the recurrent state is only checkpointed
-                # at a sparse set of positions, so the Mamba group's hit is the
-                # nearest checkpoint C <= curr_hit_length, not a dense block run.
-                # Rewinding the hybrid hit length to C makes the scheduler emit
-                # a chunked prefill over [C, P) with the restored initial state.
-                if isinstance(spec, MambaSpec):
-                    if self._sparse_tracker is not None and curr_hit_length > 0:
-                        self._observe_sparse_hit(curr_hit_length)
-                    sparse_hit_length = _resolve_sparse_mamba_hit(curr_hit_length)
-                    if sparse_hit_length is not None:
-                        curr_hit_length = sparse_hit_length
-                        for group_id in group_ids:
-                            hit_blocks_by_group[group_id] = []
-                        continue
-
-                effective_block_size = self._get_effective_block_size(spec)
-                cached_blocks = hit_blocks_by_group[group_ids[0]]
-                if isinstance(spec, FullAttentionSpec) and cached_blocks is not None:
-                    num_blocks = curr_hit_length // effective_block_size
-                    curr_hit_length = num_blocks * effective_block_size
-                    continue
-
-                use_eagle = (
-                    idx in self.eagle_attn_group_indices
-                    and idx not in eagle_verified
-                )
-
-                _max_length = curr_hit_length
-                if use_eagle and not isinstance(spec, MambaSpec):
-                    _max_length = min(
-                        curr_hit_length + spec.block_size, max_cache_hit_length
-                    )
-                eagle_kwarg = {"drop_eagle_block": use_eagle}
-                hit_blocks = manager_cls.find_longest_cache_hit(
-                    block_hashes=_get_block_hashes(spec),
-                    max_length=_max_length,
-                    kv_cache_group_ids=group_ids,
-                    block_pool=self.block_pool,
-                    kv_cache_spec=spec,
-                    **eagle_kwarg,
-                    alignment_tokens=self.lcm_block_size,
-                    dcp_world_size=self.dcp_world_size,
-                    pcp_world_size=self.pcp_world_size,
-                )
-                _new_hit_length = len(hit_blocks[0]) * effective_block_size
-                if use_eagle:
-                    eagle_verified.add(idx)
-                elif _new_hit_length < curr_hit_length:
-                    eagle_verified.clear()
-                curr_hit_length = _new_hit_length
-                curr_hit_length = len(hit_blocks[0]) * effective_block_size
-                for group_id, blocks in zip(group_ids, hit_blocks):
-                    hit_blocks_by_group[group_id] = blocks
-
-            if curr_hit_length >= hit_length:
-                break
-            hit_length = curr_hit_length
-            if is_simple_hybrid:
-                break
-
-        spec, group_ids, _ = self.attention_groups[0]
-        if isinstance(spec, FullAttentionSpec):
-            num_blocks = hit_length // self._get_effective_block_size(spec)
-            for group_id in group_ids:
-                if (blks := hit_blocks_by_group[group_id]) is not None:
-                    del blks[num_blocks:]
-
-        return (
-            tuple(blocks if blocks is not None else [] for blocks in hit_blocks_by_group),
-            hit_length,
-        )
-
-    cls.find_longest_cache_hit = find_longest_cache_hit
-
-
-# ---------------------------------------------------------------------------
-# 2. Model runner
-# ---------------------------------------------------------------------------
-def _patch_model_runner() -> None:
-    from vllm.logger import logger
-    from vllm.v1.kv_cache_interface import MambaSpec
-
-    from vllm_ascend.worker import model_runner_v1 as mod
-    from vllm_ascend_sparse_pc.checkpoint import RecurrentCheckpoint
-    from vllm_ascend_sparse_pc.coordinator import get_checkpoint_positions
-    from vllm_ascend_sparse_pc.runner import (
-        capture_checkpoint_state,
-        restore_checkpoint_state,
-    )
-
-    cls = mod.NPUModelRunner
-
-    # --- __init__: add sparse state ---
-    orig_init = cls.__init__
-
-    def patched_init(self, *args: Any, **kwargs: Any) -> None:
-        orig_init(self, *args, **kwargs)
-        self._sparse_prefix_cache_enabled: bool = False
-        self._sparse_prefix_cache_initialized: bool = False
-        self._sparse_captured_reqs: set[str] = set()
-        self._sparse_state_buffer: dict[tuple, Any] = {}
-        self._sparse_checkpoint_interval: int = 0
-        self._sparse_block_size: int = 0
-        self._sparse_state_copy_funcs: Any = None
-
-    cls.__init__ = patched_init
-
-    # --- sparse worker-side methods ---
-    def _init_sparse_prefix_cache(self) -> None:
-        if self._sparse_prefix_cache_initialized:
-            return
-        self._sparse_prefix_cache_initialized = True
-
-        if not envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED:
-            return
-        if not self.model_config.is_hybrid:
-            return
-
-        self._sparse_prefix_cache_enabled = True
-        self._sparse_checkpoint_interval = int(
-            envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_CHECKPOINT_INTERVAL
-        )
-        self._sparse_block_size = int(
-            envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_KERNEL_BLOCK_SIZE
-        )
-        self._sparse_state_copy_funcs = self.model.get_mamba_state_copy_func()
-        logger.info(
-            "Sparse prefix cache enabled (interval=%d tokens).",
-            self._sparse_checkpoint_interval,
-        )
-
-    def _mamba_kv_caches_by_layer(self) -> dict[int, tuple[Any, Any]]:
-        forward_context = self.compilation_config.static_forward_context
-        result: dict[int, tuple[Any, Any]] = {}
-        layer_idx = 0
-        for group in self.kv_cache_config.kv_cache_groups:
-            if not isinstance(group.kv_cache_spec, MambaSpec):
-                continue
-            for layer_name in group.layer_names:
-                attention = forward_context[layer_name]
-                # GDN attention.kv_cache == [conv_state, ssm_state].
-                result[layer_idx] = (attention.kv_cache[0], attention.kv_cache[1])
-                layer_idx += 1
-        return result
-
-    def _sparse_mamba_group_id(self) -> int | None:
-        for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
-            if isinstance(group.kv_cache_spec, MambaSpec):
-                return gid
-        return None
-
-    def _sparse_block_ids(self, req_idx: int) -> list[int] | None:
-        mamba_gid = self._sparse_mamba_group_id()
-        if mamba_gid is None:
-            return None
-        block_table = self.input_batch.block_table[mamba_gid].get_numpy_array()
-        if req_idx >= block_table.shape[0]:
-            return None
-        return [int(b) for b in block_table[req_idx]]
-
-    def _maybe_restore_sparse_checkpoints(self) -> None:
-        self._init_sparse_prefix_cache()
-        if not self._sparse_prefix_cache_enabled:
-            return
-        kv_caches_by_layer = self._mamba_kv_caches_by_layer()
-        if not kv_caches_by_layer:
-            return
-        block_size = self._sparse_block_size
-        for i, req_id in enumerate(self.input_batch.req_ids):
-            req_state = self.requests.get(req_id)
-            if req_state is None:
-                continue
-            c = req_state.num_computed_tokens
-            if c <= 0:
-                continue
-            prompt = req_state.prompt_token_ids
-            if prompt is None:
-                continue
-            checkpoint = self._sparse_state_buffer.get(tuple(prompt[:c]))
-            if checkpoint is None:
-                continue
-            block_ids = self._sparse_block_ids(i)
-            if block_ids is None:
-                continue
-            dest_block_idx = c // block_size - 1
-            if dest_block_idx < 0 or dest_block_idx >= len(block_ids):
-                continue
-            restore_checkpoint_state(
-                checkpoint,
-                kv_caches_by_layer,
-                block_ids,
-                dest_block_idx,
-                self._sparse_state_copy_funcs,
-            )
-
-    def _maybe_capture_sparse_checkpoints(self) -> None:
-        self._init_sparse_prefix_cache()
-        if not self._sparse_prefix_cache_enabled:
-            return
-        kv_caches_by_layer = self._mamba_kv_caches_by_layer()
-        if not kv_caches_by_layer:
-            return
-        block_size = self._sparse_block_size
-        for i, req_id in enumerate(self.input_batch.req_ids):
-            req_state = self.requests.get(req_id)
-            if req_state is None or req_id in self._sparse_captured_reqs:
-                continue
-            if req_state.num_computed_tokens < req_state.num_tokens:
-                continue  # still prefilling
-            prompt = req_state.prompt_token_ids
-            if prompt is None:
-                continue  # prompt-embed request: no token-id prefix key
-            block_ids = self._sparse_block_ids(i)
-            if block_ids is None:
-                continue
-            seq_len = len(prompt)
-            for pos in get_checkpoint_positions(seq_len):
-                src_block_idx = pos // block_size - 1
-                if src_block_idx < 0 or src_block_idx >= len(block_ids):
-                    continue
-                recurrent, conv = capture_checkpoint_state(
-                    kv_caches_by_layer,
-                    block_ids,
-                    src_block_idx,
-                    self._sparse_state_copy_funcs,
-                )
-                key = tuple(prompt[:pos])
-                self._sparse_state_buffer[key] = RecurrentCheckpoint(
-                    position=pos,
-                    recurrent_states=recurrent,
-                    conv_states=conv,
-                )
-            self._sparse_captured_reqs.add(req_id)
-
-    cls._init_sparse_prefix_cache = _init_sparse_prefix_cache
-    cls._mamba_kv_caches_by_layer = _mamba_kv_caches_by_layer
-    cls._sparse_mamba_group_id = _sparse_mamba_group_id
-    cls._sparse_block_ids = _sparse_block_ids
-    cls._maybe_restore_sparse_checkpoints = _maybe_restore_sparse_checkpoints
-    cls._maybe_capture_sparse_checkpoints = _maybe_capture_sparse_checkpoints
-
-    # --- capture after prefill ---
-    orig_update_after = cls._update_states_after_model_execute
-
-    def patched_update_after(self, output_token_ids, scheduler_output) -> None:
-        self._maybe_capture_sparse_checkpoints()
-        return orig_update_after(self, output_token_ids, scheduler_output)
-
-    cls._update_states_after_model_execute = patched_update_after
-
-    # --- restore before the forward ---
-    #
-    # NOTE: the original in-tree code calls ``_maybe_restore_sparse_checkpoints``
-    # deep inside ``execute_model`` (after ``_prepare_inputs`` and the
-    # mamba-align preprocess, before ``use_compress``/forward). For
-    # ``mamba_cache_mode='all'`` — the only mode sparse prefix caching supports
-    # — nothing between ``_update_states`` and the forward writes the recurrent
-    # state blocks (the align preprocess is skipped), so restoring right after
-    # ``_update_states`` (which has already rewound ``num_computed_tokens`` to
-    # ``C`` and built ``self.input_batch.block_table``) is equivalent and avoids
-    # copying the entire ``execute_model``.
-    orig_update_states = cls._update_states
-
-    def patched_update_states(self, scheduler_output):
-        result = orig_update_states(self, scheduler_output)
-        self._maybe_restore_sparse_checkpoints()
-        return result
-
-    cls._update_states = patched_update_states
-
-
-# ---------------------------------------------------------------------------
-# 3. Multiproc executor (cross-process shared state)
-# ---------------------------------------------------------------------------
-def _sparse_worker_main(**kwargs: Any):
-    """Worker entry point substituted for ``WorkerProc.worker_main``.
-
-    Runs in each spawned TP worker before the real worker main. It (1)
-    re-attaches the cross-process ``multiprocessing.Manager`` proxy carrying the
-    frozen DP checkpoint positions and (2) re-applies the plugin patches in this
-    process. vllm loads ``vllm.general_plugins`` in every process (including
-    workers), so the patches normally arrive via that path too; the explicit
-    ``apply()`` here is a belt-and-suspenders that also makes the patch reliable
-    if a deployment uses a non-standard plugin-loading path.
-
-    This must stay a module-level function: it is passed as ``target`` to
-    ``multiprocessing.Process`` and therefore has to be picklable (a nested
-    function would fail under the ``spawn`` start method).
-    """
-    from vllm.v1.executor.multiproc_executor import WorkerProc
-
-    from vllm_ascend_sparse_pc.shared import attach_sparse_shared_state
-
-    proxy = kwargs.pop("sparse_shared_state", None)
-    if proxy is not None:
-        attach_sparse_shared_state(proxy)
-
-    # Idempotent: applies any patch not yet active in this process.
-    apply()
-
-    return WorkerProc.worker_main(**kwargs)
-
-
-def _patch_multiproc_executor() -> None:
-    # The cross-process Manager proxy is only needed for the DP (hist_exp_decay)
-    # strategy; fixed_interval is prefix-consistent with no shared state.
-    # Importing ``patch_multiproc_executor`` also swaps in
-    # ``AscendMultiprocExecutor``, so avoid that side effect unless it is
-    # actually required.
-    if (
-        not envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED
-        or envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY != "hist_exp_decay"
-    ):
-        return
-
-    from vllm.config import VllmConfig
-    from vllm.utils.system_utils import get_mp_context
-
-    from vllm.v1.executor.multiproc_executor import UnreadyWorkerProcHandle
-
-    from vllm_ascend.patch.platform import patch_multiproc_executor as mod
-    from vllm_ascend_sparse_pc.shared import init_sparse_shared_state
-
-    proc_cls = mod.AscendWorkerProc
-
-    @staticmethod
-    def patched_make_worker_process(
-        vllm_config: VllmConfig,
-        local_rank: int,
-        rank: int,
-        distributed_init_method: str,
-        input_shm_handle,
-        shared_worker_lock,
-        is_driver_worker: bool = False,
-        inherited_fds: list[int] | None = None,
-    ) -> UnreadyWorkerProcHandle:
-        context = get_mp_context()
-        # Ready pipe to communicate readiness from child to parent
-        ready_reader, ready_writer = context.Pipe(duplex=False)
-        # Death pipe to let child detect parent process exit
-        death_reader, death_writer = context.Pipe(duplex=False)
-        if inherited_fds is not None:
-            inherited_fds = inherited_fds.copy()
-            inherited_fds.extend((ready_reader.fileno(), death_writer.fileno()))
-        process_kwargs = {
-            "vllm_config": vllm_config,
-            "local_rank": local_rank,
-            "rank": rank,
-            "distributed_init_method": distributed_init_method,
-            "input_shm_handle": input_shm_handle,
-            "ready_pipe": ready_writer,
-            "death_pipe": death_reader,
-            "shared_worker_lock": shared_worker_lock,
-            "is_driver_worker": is_driver_worker,
-            # Have the worker close parent end of this worker's pipes too
-            "inherited_fds": inherited_fds if inherited_fds is not None else [],
-        }
-
-        # Hand the sparse-prefix-cache Manager proxy to the worker so the
-        # DP-optimal checkpoint positions are visible in the worker process.
-        # ``init_sparse_shared_state`` is idempotent; ``None`` when sparse
-        # caching is disabled or the fixed_interval strategy is in use.
-        sparse_shared_state = None
-        if (
-            envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED
-            and envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY == "hist_exp_decay"
+        attention = []
+        mamba = []
+        for spec, group_ids, manager_cls in coordinator.attention_groups:
+            if isinstance(spec, FullAttentionSpec):
+                attention.append((spec, group_ids, manager_cls))
+            elif isinstance(spec, MambaSpec):
+                mamba.append((spec, group_ids))
+        config = self.vllm_config
+        parallel = config.parallel_config
+        if not (
+            coordinator.enable_caching
+            and len(attention) == len(mamba) == 1
+            and len(coordinator.attention_groups) == 2
+            and mamba[0][0].mamba_cache_mode == "align"
+            and mamba[0][0].mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+            and mamba[0][0].num_speculative_blocks == 0
+            and config.speculative_config is None
+            and not coordinator.use_eagle
+            and config.kv_transfer_config is None
+            and getattr(config, "ec_transfer_config", None) is None
+            and not getattr(self, "use_v2_model_runner", False)
+            and parallel.pipeline_parallel_size == 1
+            and coordinator.pcp_world_size == coordinator.dcp_world_size == 1
+            and parallel.distributed_executor_backend in ("uni", "mp", None)
+            and getattr(parallel, "nnodes_within_dp", 1) == 1
         ):
-            sparse_shared_state = init_sparse_shared_state()
-        process_kwargs["sparse_shared_state"] = sparse_shared_state
+            logger.info("Sparse prefix cache is inactive for this engine configuration.")
+            return
 
-        # Run EngineCore busy loop in background process.
-        proc = context.Process(
-            target=_sparse_worker_main,
-            kwargs=process_kwargs,
-            name=f"VllmWorker-{rank}",
-            daemon=False,
+        # A zero budget leaves the engine on its native prefix cache.
+        if envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_BUDGET_GB <= 0:
+            return
+        runtime = SparseCacheScheduler(
+            coordinator, parallel.tensor_parallel_size, attention[0]
         )
-        proc.start()
-        # Close child ends of pipes here in the parent
-        ready_writer.close()
-        death_reader.close()
-        # Keep death_writer open in parent - when parent exits,
-        # death_reader in child will get EOFError
-        return UnreadyWorkerProcHandle(proc, rank, ready_reader, death_writer)
+        install_sparse_cache(self, runtime, mamba[0][1])
 
-    proc_cls.make_worker_process = patched_make_worker_process
+    Scheduler.__init__ = init
 
 
-# ---------------------------------------------------------------------------
-# Public entry point
-# ---------------------------------------------------------------------------
-_PATCHES: tuple[tuple[str, Any], ...] = (
-    ("kv_cache_coordinator", _patch_kv_cache_coordinator),
-    ("model_runner", _patch_model_runner),
-    ("multiproc_executor", _patch_multiproc_executor),
-)
+def _patch_mamba_manager(manager) -> None:
+    """Allocate a private source slot for the native align-mode copy."""
+    original_allocate = manager.allocate_new_computed_blocks
+    original_count = manager.get_num_blocks_to_allocate
+
+    def allocate(
+        request_id, new_computed_blocks, num_local_computed_tokens,
+        num_external_computed_tokens,
+    ):
+        if num_local_computed_tokens and not new_computed_blocks:
+            # The native external-state allocation already reserves exactly the
+            # last live slot and pads the earlier positions with null blocks.
+            return original_allocate(request_id, (), 0, num_local_computed_tokens)
+        return original_allocate(
+            request_id, new_computed_blocks, num_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+
+    def count(
+        request_id, num_tokens, new_computed_blocks, total_computed_tokens,
+        num_tokens_main_model, apply_admission_cap=False,
+    ):
+        needs_source = (
+            total_computed_tokens > 0
+            and not new_computed_blocks
+            and request_id not in manager._allocated_block_reqs
+        )
+        if needs_source:
+            # Present the covered prefix to the base predictor. Both the
+            # upstream manager and Ascend's override then count the live block
+            # while we explicitly account for the private restore source.
+            new_computed_blocks = (manager.block_pool.null_block,) * (
+                total_computed_tokens // manager.block_size
+            )
+        return original_count(
+            request_id, num_tokens, new_computed_blocks, total_computed_tokens,
+            num_tokens_main_model, apply_admission_cap=apply_admission_cap,
+        ) + int(needs_source)
+
+    def skip_native_cache(*args, **kwargs):
+        pass
+
+    manager.allocate_new_computed_blocks = allocate
+    manager.get_num_blocks_to_allocate = count
+    manager.cache_blocks = skip_native_cache
+
+
+def install_sparse_cache(
+    scheduler, runtime: SparseCacheScheduler, mamba_ids: list[int]
+) -> None:
+    coordinator = runtime.coordinator
+    for group_id in mamba_ids:
+        _patch_mamba_manager(coordinator.single_type_managers[group_id])
+    coordinator.find_longest_cache_hit = runtime.find_longest_cache_hit
+
+    original_split = scheduler._mamba_block_aligned_split
+    original_schedule = scheduler.schedule
+    original_update = scheduler.update_from_output
+    original_reset = scheduler.kv_cache_manager.reset_prefix_cache
+    original_shutdown = scheduler.shutdown
+
+    def split(
+        request, num_new_tokens, num_new_local_computed_tokens=0,
+        num_external_computed_tokens=0,
+    ):
+        tokens = original_split(
+            request, num_new_tokens, num_new_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+        start = (
+            request.num_computed_tokens + num_new_local_computed_tokens
+            + num_external_computed_tokens
+        )
+        return runtime.limit_prefill(request, start, tokens)
+
+    def schedule(*args, **kwargs):
+        runtime.lookup_pins = Counter()
+        keep: Counter[CheckpointKey] = Counter()
+        try:
+            output = original_schedule(*args, **kwargs)
+            plan = runtime.make_plan(output, scheduler.requests)
+            if plan is not None:
+                output.sparse_pc_plan = plan
+            runtime.replan()
+            if plan is not None:
+                keep.update(key for key, _ in plan.restores.values())
+            return output
+        finally:
+            runtime.release(runtime.lookup_pins - keep)
+            runtime.lookup_pins = None
+
+    def update(scheduler_output, *args, **kwargs):
+        try:
+            return original_update(scheduler_output, *args, **kwargs)
+        finally:
+            plan = getattr(scheduler_output, "sparse_pc_plan", None)
+            if plan is not None and plan.restores:
+                runtime.release(Counter(key for key, _ in plan.restores.values()))
+
+    def reset(*args, **kwargs):
+        result = original_reset(*args, **kwargs)
+        if result:
+            runtime.invalidate()
+        return result
+
+    def shutdown():
+        try:
+            return original_shutdown()
+        finally:
+            runtime.manager.shutdown()
+
+    scheduler._mamba_block_aligned_split = split
+    scheduler.schedule = schedule
+    scheduler.update_from_output = update
+    scheduler.kv_cache_manager.reset_prefix_cache = reset
+    scheduler.shutdown = shutdown
+
+
+def _patch_model_runner() -> None:
+    from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
+
+    original_execute = NPUModelRunner.execute_model
+    original_update = NPUModelRunner._update_states
+
+    @wraps(original_execute)
+    def execute(self, scheduler_output, *args, **kwargs):
+        plan = getattr(scheduler_output, "sparse_pc_plan", None)
+        if plan is None:
+            return original_execute(self, scheduler_output, *args, **kwargs)
+        if not hasattr(self, "_sparse_pc_worker"):
+            self._sparse_pc_worker = SparseCacheWorker(self, plan.budget)
+        result = original_execute(self, scheduler_output, *args, **kwargs)
+        if plan.captures:
+            self._sparse_pc_worker.capture(plan)
+        return result
+
+    @wraps(original_update)
+    def update(self, scheduler_output):
+        result = original_update(self, scheduler_output)
+        plan = getattr(scheduler_output, "sparse_pc_plan", None)
+        if plan is not None and plan.restores:
+            self._sparse_pc_worker.restore(plan)
+        return result
+
+    NPUModelRunner.execute_model = execute
+    NPUModelRunner._update_states = update
 
 
 def apply() -> None:
-    """Apply all monkey-patches. Idempotent; safe to call more than once.
-
-    Each integration point is applied independently: if one target module is not
-    importable in this process (e.g. the worker-only model runner in the
-    engine-core process), the others still apply, and the failed one is retried
-    on the next ``apply()`` call.
-    """
+    """Install the runtime hooks once in each vLLM process."""
+    if not envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED:
+        return
     _preimport_ascend_ops()
-    for name, patch_fn in _PATCHES:
+    for name, patch in (("scheduler", _patch_scheduler), ("runner", _patch_model_runner)):
         if name in _APPLIED:
             continue
         try:
-            patch_fn()
+            patch()
         except (ImportError, AttributeError) as exc:
-            logger.warning(
-                "vllm-ascend-sparse-pc: skipped %s patch (%s). "
-                "It will be retried on the next apply().",
-                name,
-                exc,
-            )
+            logger.warning("Sparse prefix cache could not patch %s: %s", name, exc)
         else:
             _APPLIED.add(name)

@@ -22,8 +22,7 @@ This package is a monkey-patch plugin for vllm-ascend implementing
 The algorithm code is fully self-contained here (``strategies``, ``checkpoint``,
 ``store``, ``coordinator``, ``runner``, ``shared``). Importing this package also
 applies the runtime monkey-patches (``patch.apply()``) that wire the algorithm
-into vllm-ascend's ``AscendHybridKVCacheCoordinator``, ``NPUModelRunner`` and the
-multiprocessing executor.
+into the vLLM scheduler and Ascend's ``NPUModelRunner`` when enabled.
 
 Usage::
 
@@ -108,12 +107,8 @@ def register() -> None:
 
     vllm discovers and calls this automatically when it starts, which is what
     makes the patch take effect in the engine-core process without any launcher
-    code change. Worker-side patches are applied both here (if vllm also loads
-    general plugins in workers) and via the multiproc-executor worker entry
-    point (``patch._sparse_worker_main``), so they are reliable regardless of
-    vllm's plugin-loading order. The auto-apply on import above already runs for
-    a manual import; this hook exists so vllm can load the plugin without any
-    code change to the launcher.
+    code change. vLLM loads general plugins in its workers as well. A manual
+    import applies the same patches in the importing process.
     """
     apply()
 

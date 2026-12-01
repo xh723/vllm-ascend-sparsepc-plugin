@@ -305,19 +305,18 @@ class HistogramTracker:
 
     def get_positions(self, seq_len: int) -> list[int]:
         """Get checkpoint positions for a request of the given length."""
+        if (
+            self.mode in ("periodic", "exp_decay")
+            and self._dirty
+            and self.n_obs > 0
+            and self.replan_interval > 0
+            and self.n_obs % self.replan_interval == 0
+        ):
+            self.solve()
+
         if self._dp_result is None:
             # No DP solution yet — use balanced fallback until the first solve.
             return balanced_positions(seq_len, self.budget)
-
-        should_solve = False
-        if self.mode == "frozen":
-            pass
-        elif self.mode in ("periodic", "exp_decay"):
-            if self._dirty and self.n_obs % self.replan_interval == 0:
-                should_solve = True
-
-        if should_solve:
-            self.solve()
 
         if not self.adaptive_backtrack and self._fixed_positions is not None:
             return [p for p in self._fixed_positions if 0 < p <= seq_len]

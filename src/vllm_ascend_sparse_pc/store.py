@@ -22,7 +22,7 @@ placement is trying to shrink.
 """
 
 from collections import OrderedDict
-from typing import Hashable
+from collections.abc import Collection, Hashable
 
 from vllm_ascend_sparse_pc.checkpoint import (
     PrefixCheckpointStore,
@@ -47,10 +47,8 @@ def _truncate_gdn(
 class SparsePrefixCache:
     """FIFO cache of sparse recurrent checkpoints under a GDN byte budget.
 
-    Entries are keyed by an opaque hashable prefix identity (the coordinator
-    uses the token-id prefix ``tuple(prompt_token_ids[:seq_len])``, which both
-    the scheduler and the worker can produce). Lookup returns the nearest
-    checkpoint at or before ``seq_len``.
+    Entries are keyed by an opaque hashable prefix identity. Lookup returns
+    the nearest checkpoint at or before ``seq_len``.
 
     Not thread-safe: it is meant to be driven by the single-threaded scheduler
     loop, matching the reference implementation.
@@ -63,18 +61,36 @@ class SparsePrefixCache:
             OrderedDict()
         )
 
-    def put(self, key: Hashable, store: PrefixCheckpointStore) -> None:
+    def put(
+        self,
+        key: Hashable,
+        store: PrefixCheckpointStore,
+        protected: Collection[Hashable] = (),
+    ) -> list[Hashable]:
+        """Insert a store and report evictions. Protected entries stay live."""
         _truncate_gdn(store, self.gdn_budget)
         gdn_b = store.gdn_bytes()
-        if gdn_b > self.gdn_budget:
-            return
-
-        while self.entries and self.gdn_used + gdn_b > self.gdn_budget:
-            _, (_, evicted_gdn) = self.entries.popitem(last=False)
-            self.gdn_used -= evicted_gdn
-
+        if not gdn_b or key in protected:
+            return []
+        previous_bytes = self.entries[key][1] if key in self.entries else 0
+        needed = self.gdn_used - previous_bytes + gdn_b - self.gdn_budget
+        evicted = []
+        if needed > 0:
+            for candidate, (_, size) in self.entries.items():
+                if candidate == key or candidate in protected:
+                    continue
+                evicted.append(candidate)
+                needed -= size
+                if needed <= 0:
+                    break
+            if needed > 0:
+                return []
+        for candidate in evicted:
+            self.gdn_used -= self.entries.pop(candidate)[1]
+        self.entries.pop(key, None)
         self.entries[key] = (store, gdn_b)
-        self.gdn_used += gdn_b
+        self.gdn_used += gdn_b - previous_bytes
+        return evicted
 
     def get(self, key: Hashable) -> PrefixCheckpointStore | None:
         entry = self.entries.get(key)
