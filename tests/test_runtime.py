@@ -2,15 +2,21 @@
 """CPU regressions for the scheduler and checkpoint lifecycle."""
 
 from collections import Counter
+from copy import deepcopy
 from multiprocessing import get_context
 from os import environ
 from pickle import dumps, loads
+from sys import modules
 from types import SimpleNamespace as Data
 from unittest import TestCase
 from unittest.mock import patch
 
 from vllm_ascend_sparse_pc.checkpoint import PrefixCheckpointStore, RecurrentCheckpoint
-from vllm_ascend_sparse_pc.patch import _patch_mamba_manager
+from vllm_ascend_sparse_pc.patch import (
+    _patch_mamba_manager,
+    _patch_model_runner,
+    _supported_speculative_tokens,
+)
 from vllm_ascend_sparse_pc.runtime import (
     CheckpointPlan,
     SparseCacheScheduler,
@@ -42,13 +48,15 @@ def capture_in_worker(serialized_plan, rank):
     worker.cache = SparsePrefixCache(plan.budget)
     worker.rank_mask = 1 << rank
     worker.copy_funcs = None
-    worker.runner = Data(mamba_state_idx={"req": 0})
+    worker.runner = Data(
+        requests={"req": Data(num_computed_tokens=512)}, mamba_state_idx={"req": 0}
+    )
     worker.state_blocks = lambda req_id, position: [({}, [2], 0)]
     with patch(
         "vllm_ascend_sparse_pc.runtime.capture_checkpoint_state",
         return_value=({"gdn": Tensor(plan.budget)}, {}),
     ) as copy:
-        worker.capture(plan)
+        worker.capture(plan, {"req": 512})
         copy.assert_called_once_with({}, [2], 0, None, device="cpu")
 
 
@@ -56,20 +64,27 @@ class AttentionManager:
     @classmethod
     def find_longest_cache_hit(cls, **kwargs):
         size = kwargs["kv_cache_spec"].block_size
-        return ([1, 2, 3][: kwargs["max_length"] // size],)
+        group_ids = kwargs["kv_cache_group_ids"]
+        blocks = [1, 2, 3][: kwargs["max_length"] // size]
+        if kwargs["drop_eagle_block"]:
+            blocks = blocks[:-1]
+        return tuple([block + 3 * group for block in blocks] for group in group_ids)
 
 
 class TestRuntime(TestCase):
-    def make_scheduler(self):
+    def make_scheduler(self, speculative_tokens=0, attention_groups=None):
+        if attention_groups is None:
+            attention_groups = [(Data(block_size=512), [0], AttentionManager, False)]
+        num_attention_groups = sum(len(group_ids) for _, group_ids, _, _ in attention_groups)
         coordinator = Data(
             lcm_block_size=512,
             hash_block_size=512,
             max_model_len=4096,
-            kv_cache_config=Data(kv_cache_groups=[None, None]),
+            kv_cache_config=Data(kv_cache_groups=[None] * (num_attention_groups + 1)),
             block_pool=None,
         )
         runtime = SparseCacheScheduler(
-            coordinator, 2, (Data(block_size=512), [0], AttentionManager)
+            coordinator, 2, attention_groups, speculative_tokens=speculative_tokens
         )
         self.addCleanup(runtime.manager.shutdown)
         return runtime
@@ -131,6 +146,7 @@ class TestRuntime(TestCase):
                 req_ids=["req"], num_computed_tokens=[512], resumed_req_ids={"req"}
             ),
             num_scheduled_tokens={"req": 1024},
+            scheduled_spec_decode_tokens={},
         )
         plan = runtime.make_plan(output, {"req": request})
         self.assertEqual(plan.restores, {"req": ((0, b"first"), 512)})
@@ -169,7 +185,9 @@ class TestRuntime(TestCase):
 
         def predict(_req, _tokens, blocks, computed, end, **_kwargs):
             # Mirrors Ascend's additional allocation for externally loaded state.
-            return 1 + int(computed > len(blocks) * 512 and end > computed)
+            return 1 + manager.num_speculative_blocks + int(
+                computed > len(blocks) * 512 and end > computed
+            )
 
         def allocate(req, blocks, local, external):
             return req, blocks, local, external
@@ -178,10 +196,133 @@ class TestRuntime(TestCase):
             allocate_new_computed_blocks=allocate,
             get_num_blocks_to_allocate=predict,
             _allocated_block_reqs=set(),
+            num_speculative_blocks=3,
             block_size=512,
             block_pool=Data(null_block=null),
         )
         _patch_mamba_manager(manager)
-        self.assertEqual(manager.get_num_blocks_to_allocate("req", 2500, [], 1024, 2500), 2)
+        self.assertEqual(manager.get_num_blocks_to_allocate("req", 2500, [], 1024, 2500), 5)
         self.assertEqual(manager.allocate_new_computed_blocks("req", [], 1024, 0), ("req", (), 0, 1024))
         self.assertIsNone(manager.cache_blocks("req", 2048))
+
+    def test_accepts_normalized_qwen_mtp_with_matching_state_slots(self):
+        for method in ("qwen3_5_mtp", "mtp"):
+            config = Data(method=method, num_speculative_tokens=3)
+            self.assertEqual(_supported_speculative_tokens(config, 3), 3)
+            self.assertIsNone(_supported_speculative_tokens(config, 0))
+        self.assertIsNone(
+            _supported_speculative_tokens(Data(method="eagle3", num_speculative_tokens=3), 3)
+        )
+        self.assertEqual(_supported_speculative_tokens(None, 0), 0)
+
+    def test_mtp_drops_the_native_tail_and_trims_all_attention_groups(self):
+        spec = Data(block_size=512)
+        runtime = self.make_scheduler(
+            speculative_tokens=3,
+            attention_groups=[
+                (spec, [0], AttentionManager, False),
+                (spec, [1], AttentionManager, True),
+            ],
+        )
+        hashes = [b"first", b"shared", b"last"]
+        runtime.lookup_pins = Counter()
+        for position in (1024, 1536):
+            runtime.directory.workers[runtime.key(hashes, position)] = runtime.all_workers
+        self.assertEqual(
+            runtime.find_longest_cache_hit(hashes, 1536), (([1, 2], [4, 5], []), 1024)
+        )
+        self.assertEqual(runtime.find_longest_cache_hit(hashes, 1024), (([], [], []), 0))
+        runtime.release(runtime.lookup_pins)
+
+    def test_mtp_only_captures_prompt_rows_with_committed_base_state(self):
+        runtime = self.make_scheduler(speculative_tokens=3)
+        runtime.positions = [512, 1024]
+        hashes = [b"first", b"shared"]
+        requests = {
+            req: Data(num_prompt_tokens=1028, block_hashes=hashes, has_encoder_inputs=False)
+            for req in ("prompt", "drafts", "short")
+        }
+        self.assertEqual(runtime.limit_prefill(requests["prompt"], 0, 1028), 512)
+        self.assertEqual(runtime.limit_prefill(requests["prompt"], 508, 520), 520)
+        self.assertEqual(runtime.limit_prefill(requests["prompt"], 512, 516), 516)
+        output = Data(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=Data(
+                req_ids=["prompt", "drafts", "short"],
+                num_computed_tokens=[512, 512, 1020],
+                resumed_req_ids=set(),
+            ),
+            num_scheduled_tokens={"prompt": 512, "drafts": 512, "short": 4},
+            scheduled_spec_decode_tokens={"drafts": [1, 2, 3]},
+        )
+        plan = runtime.make_plan(output, requests)
+        self.assertEqual(set(plan.captures), {"prompt"})
+
+    def test_mtp_runner_restores_before_native_copy_after_scheduler_output_deepcopy(self):
+        order = []
+
+        class Runner:
+            def execute_model(self, scheduler_output):
+                copied = deepcopy(scheduler_output)
+                self._prepare_inputs(copied, [512])
+                order.append("native align copy")
+
+            def _prepare_inputs(self, scheduler_output, scheduled_tokens):
+                order.append("input prep")
+
+        runtime = self.make_scheduler(speculative_tokens=3)
+        key = (0, b"shared")
+        plan = CheckpointPlan(
+            {"req": ((0, b"next"), 1024)}, {"req": (key, 512)}, runtime.directory, 16
+        )
+
+        def restore(copied_plan):
+            self.assertIs(copied_plan.directory, plan.directory)
+            self.assertEqual(copied_plan.restores, plan.restores)
+            order.append("restore")
+
+        runner = Runner()
+        runner._sparse_pc_worker = Data(
+            restore=restore,
+            capture=lambda captured_plan, scheduled_tokens: order.append("capture"),
+        )
+        with patch.dict(
+            modules, {"vllm_ascend.worker.model_runner_v1": Data(NPUModelRunner=Runner)}
+        ):
+            _patch_model_runner()
+        runner.execute_model(Data(sparse_pc_plan=plan, num_scheduled_tokens={"req": 512}))
+        self.assertEqual(order, ["input prep", "restore", "native align copy", "capture"])
+
+    def test_mtp_does_not_publish_a_corrected_optimistic_boundary(self):
+        worker = SparseCacheWorker.__new__(SparseCacheWorker)
+        worker.cache = SparsePrefixCache(16)
+        worker.runner = Data(requests={"req": Data(num_computed_tokens=509)})
+        key = (0, b"prefix")
+        plan = CheckpointPlan({"req": (key, 1024)}, {}, None, 16)
+        with patch("vllm_ascend_sparse_pc.runtime.capture_checkpoint_state") as copy:
+            worker.capture(plan, {"req": 512})
+            copy.assert_not_called()
+        self.assertIsNone(worker.cache.get(key))
+
+    def test_mtp_restore_resets_acceptance_only_for_restored_row(self):
+        position = 512
+        key = (0, b"prefix")
+        worker = SparseCacheWorker.__new__(SparseCacheWorker)
+        worker.cache = SparsePrefixCache(16)
+        worker.cache.put(key, snapshot(position, 16))
+        worker.runner = Data(
+            requests={"restored": Data(num_computed_tokens=position)},
+            input_batch=Data(
+                num_accepted_tokens_cpu=[2, 4],
+                req_id_to_index={"decoding": 0, "restored": 1},
+            ),
+        )
+        worker.copy_funcs = None
+        worker.state_blocks = lambda req_id, pos: [({}, [12], 0)]
+        plan = CheckpointPlan({}, {"restored": (key, position)}, None, 16)
+        with patch("vllm_ascend_sparse_pc.runtime.restore_checkpoint_state") as copy:
+            worker.restore(plan)
+            copy.assert_called_once_with(
+                worker.cache.get(key).checkpoints[position], {}, [12], 0, None
+            )
+        self.assertEqual(worker.runner.input_batch.num_accepted_tokens_cpu, [2, 1])

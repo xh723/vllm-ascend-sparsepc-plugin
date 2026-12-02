@@ -23,9 +23,11 @@ changes to vllm-ascend.
 - A hybrid (full-attention + GDN linear-attention) model such as the Qwen3.8 /
   Qwen3.5 GDN family.
 - Enable vLLM prefix caching with Mamba cache mode `align`. The plugin supports
-  the V1 model runner and single-node tensor parallelism. Engines using pipeline
-  or context parallelism, speculative decoding, or a KV/encoder transfer
-  connector use native prefix caching.
+  the V1 model runner, single-node tensor parallelism, and Qwen MTP
+  (`qwen3_5_mtp`, normalized to `mtp` by vLLM) with matching GDN
+  speculative state slots. Engines using other speculative methods, pipeline
+  or context parallelism, or a KV/encoder transfer connector use native
+  prefix caching.
 
 ## Install
 
@@ -75,8 +77,10 @@ python -c "import importlib.metadata as m; print([e.value for e in m.entry_point
 ```
 
 At runtime, the engine log shows the actual token alignment, checkpoint
-interval, and per-worker CPU budget. With `STRATEGY=hist_exp_decay`, the engine
-logs each new placement after warmup and at the configured replan cadence.
+interval, per-worker CPU budget, and speculative token count. For a Qwen MTP
+configuration with three draft tokens, look for `Sparse prefix cache enabled`
+with `speculative_tokens=3`. With `STRATEGY=hist_exp_decay`, the engine logs
+each new placement after warmup and at the configured replan cadence.
 
 ## Configuration
 
@@ -114,6 +118,12 @@ prefix hash cache is bypassed for these engines.
 
 The vLLM prefix hit rate measures reused tokens `C`. The plugin also logs
 FullAttention overlap tokens and reused tokens every 100 cache lookups.
+
+With MTP, the plugin captures committed prompt prefill state and lets native
+GDN handle draft states and acceptance. FullAttention lookup applies vLLM's
+MTP trailing block drop. To exercise a hit, use two prompts sharing at least
+the logged checkpoint interval plus one FullAttention block, with additional
+tokens after that shared prefix.
 
 ## Tests
 

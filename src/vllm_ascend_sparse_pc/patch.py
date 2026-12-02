@@ -70,6 +70,18 @@ def _preimport_ascend_ops() -> None:
             exc,
         )
 
+
+def _supported_speculative_tokens(config, block_count: int) -> int | None:
+    if config is None:
+        return 0 if block_count == 0 else None
+    # vLLM 0.23 normalizes qwen3_5_mtp to mtp before building the cache specs.
+    if config.method in ("mtp", "qwen3_5_mtp"):
+        tokens = config.num_speculative_tokens
+        if block_count > 0 and tokens == block_count:
+            return tokens
+    return None
+
+
 def _patch_scheduler() -> None:
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.core.sched.scheduler import Scheduler
@@ -88,22 +100,21 @@ def _patch_scheduler() -> None:
             return
         attention = []
         mamba = []
-        for spec, group_ids, manager_cls in coordinator.attention_groups:
+        for idx, (spec, group_ids, manager_cls) in enumerate(coordinator.attention_groups):
             if isinstance(spec, FullAttentionSpec):
-                attention.append((spec, group_ids, manager_cls))
+                drop_tail = idx in coordinator.eagle_attn_group_indices
+                attention.append((spec, group_ids, manager_cls, drop_tail))
             elif isinstance(spec, MambaSpec):
                 mamba.append((spec, group_ids))
         config = self.vllm_config
         parallel = config.parallel_config
         if not (
             coordinator.enable_caching
-            and len(attention) == len(mamba) == 1
-            and len(coordinator.attention_groups) == 2
+            and attention
+            and len(mamba) == 1
+            and len(coordinator.attention_groups) == len(attention) + len(mamba)
             and mamba[0][0].mamba_cache_mode == "align"
             and mamba[0][0].mamba_type == MambaAttentionBackendEnum.GDN_ATTN
-            and mamba[0][0].num_speculative_blocks == 0
-            and config.speculative_config is None
-            and not coordinator.use_eagle
             and config.kv_transfer_config is None
             and getattr(config, "ec_transfer_config", None) is None
             and not getattr(self, "use_v2_model_runner", False)
@@ -115,11 +126,20 @@ def _patch_scheduler() -> None:
             logger.info("Sparse prefix cache is inactive for this engine configuration.")
             return
 
+        speculative_tokens = _supported_speculative_tokens(
+            config.speculative_config, mamba[0][0].num_speculative_blocks
+        )
+        if speculative_tokens is None:
+            logger.info(
+                "Sparse prefix cache is inactive for this speculative cache configuration."
+            )
+            return
         # A zero budget leaves the engine on its native prefix cache.
         if envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_BUDGET_GB <= 0:
             return
         runtime = SparseCacheScheduler(
-            coordinator, parallel.tensor_parallel_size, attention[0]
+            coordinator, parallel.tensor_parallel_size, attention,
+            speculative_tokens=speculative_tokens,
         )
         install_sparse_cache(self, runtime, mamba[0][1])
 
@@ -248,7 +268,7 @@ def _patch_model_runner() -> None:
     from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
 
     original_execute = NPUModelRunner.execute_model
-    original_update = NPUModelRunner._update_states
+    original_prepare = NPUModelRunner._prepare_inputs
 
     @wraps(original_execute)
     def execute(self, scheduler_output, *args, **kwargs):
@@ -259,19 +279,21 @@ def _patch_model_runner() -> None:
             self._sparse_pc_worker = SparseCacheWorker(self, plan.budget)
         result = original_execute(self, scheduler_output, *args, **kwargs)
         if plan.captures:
-            self._sparse_pc_worker.capture(plan)
+            self._sparse_pc_worker.capture(plan, scheduler_output.num_scheduled_tokens)
         return result
 
-    @wraps(original_update)
-    def update(self, scheduler_output):
-        result = original_update(self, scheduler_output)
+    @wraps(original_prepare)
+    def prepare(self, scheduler_output, *args, **kwargs):
+        result = original_prepare(self, scheduler_output, *args, **kwargs)
         plan = getattr(scheduler_output, "sparse_pc_plan", None)
         if plan is not None and plan.restores:
+            # Input preparation has remapped acceptance counts. Restore before the
+            # native align copy reads the state and the accepted-token offset.
             self._sparse_pc_worker.restore(plan)
         return result
 
     NPUModelRunner.execute_model = execute
-    NPUModelRunner._update_states = update
+    NPUModelRunner._prepare_inputs = prepare
 
 
 def apply() -> None:

@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 from bisect import bisect_right
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from math import lcm
 from multiprocessing import get_context
@@ -22,7 +23,7 @@ CheckpointKey = tuple[int, bytes]
 CheckpointLocation = tuple[CheckpointKey, int]
 
 
-@dataclass
+@dataclass(frozen=True)
 class CheckpointDirectory:
     """Shared metadata. The tensors stay in the worker that captured them."""
 
@@ -30,6 +31,11 @@ class CheckpointDirectory:
     pins: Any
     generation: Any
     lock: Any
+
+    def __deepcopy__(self, memo):
+        # Ascend copies SchedulerOutput on the MTP startup path. Its copy
+        # must keep the live manager proxies, including the uncopyable lock.
+        return self
 
 
 @dataclass
@@ -41,9 +47,12 @@ class CheckpointPlan:
 
 
 class SparseCacheScheduler:
-    def __init__(self, coordinator, worker_count: int, attention_group) -> None:
+    def __init__(
+        self, coordinator, worker_count: int, attention_groups, speculative_tokens: int = 0
+    ) -> None:
         self.coordinator = coordinator
-        self.attention_group = attention_group
+        self.attention_groups = attention_groups
+        self.speculative_tokens = speculative_tokens
         self.alignment = lcm(coordinator.lcm_block_size, coordinator.hash_block_size)
         self.all_workers = (1 << worker_count) - 1
         interval = envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_CHECKPOINT_INTERVAL
@@ -80,8 +89,8 @@ class SparseCacheScheduler:
         )
         logger.info(
             "Sparse prefix cache enabled (alignment=%d tokens, interval=%d tokens, "
-            "CPU budget=%d bytes per worker).",
-            self.alignment, self.interval, self.budget,
+            "CPU budget=%d bytes per worker, speculative_tokens=%d).",
+            self.alignment, self.interval, self.budget, self.speculative_tokens,
         )
 
     def key(self, block_hashes, position: int) -> CheckpointKey:
@@ -89,26 +98,37 @@ class SparseCacheScheduler:
 
     def find_longest_cache_hit(self, block_hashes, max_cache_hit_length):
         coordinator = self.coordinator
-        spec, group_ids, manager_cls = self.attention_group
-        hashes = block_hashes
-        if spec.block_size != coordinator.hash_block_size:
-            from vllm.v1.core.kv_cache_utils import BlockHashListWithBlockSize
+        overlap = max_cache_hit_length
+        attention_hits = {}
+        for spec, group_ids, manager_cls, drop_tail in self.attention_groups:
+            hashes = block_hashes
+            if spec.block_size != coordinator.hash_block_size:
+                from vllm.v1.core.kv_cache_utils import BlockHashListWithBlockSize
 
-            hashes = BlockHashListWithBlockSize(
-                block_hashes, coordinator.hash_block_size, spec.block_size
+                hashes = BlockHashListWithBlockSize(
+                    block_hashes, coordinator.hash_block_size, spec.block_size
+                )
+            # A shorter preceding group caps the hit. The MTP group still
+            # needs one extra matching block for the native trailing-block drop.
+            search_length = overlap
+            if drop_tail:
+                search_length = min(search_length + spec.block_size, max_cache_hit_length)
+            blocks_by_group = manager_cls.find_longest_cache_hit(
+                block_hashes=hashes,
+                max_length=search_length,
+                kv_cache_group_ids=group_ids,
+                block_pool=coordinator.block_pool,
+                kv_cache_spec=spec,
+                drop_eagle_block=drop_tail,
+                alignment_tokens=self.alignment,
+                dcp_world_size=1,
+                pcp_world_size=1,
             )
-        attention_hits = manager_cls.find_longest_cache_hit(
-            block_hashes=hashes,
-            max_length=max_cache_hit_length,
-            kv_cache_group_ids=group_ids,
-            block_pool=coordinator.block_pool,
-            kv_cache_spec=spec,
-            drop_eagle_block=False,
-            alignment_tokens=self.alignment,
-            dcp_world_size=1,
-            pcp_world_size=1,
-        )
-        overlap = len(attention_hits[0]) * spec.block_size
+            overlap = min(overlap, len(blocks_by_group[0]) * spec.block_size)
+            for group_id, blocks in zip(group_ids, blocks_by_group):
+                attention_hits[group_id] = blocks, spec.block_size
+            if not overlap:
+                break
         hit = self.reserve_hit(block_hashes, overlap)
         if self.tracker is not None:
             self.tracker.observe(overlap)
@@ -122,8 +142,8 @@ class SparseCacheScheduler:
                 self.lookups, self.attention_tokens, self.reused_tokens,
             )
         hits = [[] for _ in coordinator.kv_cache_config.kv_cache_groups]
-        for group_id, blocks in zip(group_ids, attention_hits):
-            hits[group_id] = blocks[:hit // spec.block_size]
+        for group_id, (blocks, block_size) in attention_hits.items():
+            hits[group_id] = blocks[:hit // block_size]
         return tuple(hits), hit
 
     def reserve_hit(self, block_hashes, overlap: int) -> int:
@@ -170,6 +190,11 @@ class SparseCacheScheduler:
                 end = min(end, self.positions[index])
         else:
             end = min(end, (start // self.interval + 1) * self.interval)
+        if self.speculative_tokens:
+            # Extra splits must not create decode-sized chunks or tails.
+            decode_width = self.speculative_tokens + 1
+            if end - start <= decode_width or 0 < request.num_prompt_tokens - end <= decode_width:
+                return tokens
         return end - start
 
     def make_plan(self, output, requests) -> CheckpointPlan | None:
@@ -193,6 +218,10 @@ class SparseCacheScheduler:
             if (
                 tokens > 0
                 and end <= request.num_prompt_tokens
+                and not output.scheduled_spec_decode_tokens.get(req_id)
+                # A short prompt row can be folded into speculative GDN
+                # metadata in a mixed batch and write state into draft slots.
+                and (not self.speculative_tokens or tokens > self.speculative_tokens + 1)
                 and end % self.alignment == 0
                 and (end in self.positions if self.positions else end % self.interval == 0)
             ):
@@ -254,18 +283,28 @@ class SparseCacheWorker:
             yield caches, block_ids, index
 
     def restore(self, plan: CheckpointPlan) -> None:
+        batch = self.runner.input_batch
         for req_id, (key, position) in plan.restores.items():
             store = self.cache.get(key)
             if store is None:
                 raise RuntimeError(f"Pinned sparse GDN checkpoint is missing at token {position}")
+            if self.runner.requests[req_id].num_computed_tokens != position:
+                raise RuntimeError(f"Sparse GDN restore boundary changed at token {position}")
             checkpoint = store.checkpoints[position]
             for caches, block_ids, index in self.state_blocks(req_id, position):
                 restore_checkpoint_state(checkpoint, caches, block_ids, index, self.copy_funcs)
+            # The checkpoint is a committed state in the base slot. A previous
+            # decode row's acceptance offset would select uninitialized slots.
+            batch.num_accepted_tokens_cpu[batch.req_id_to_index[req_id]] = 1
 
-    def capture(self, plan: CheckpointPlan) -> None:
+    def capture(self, plan: CheckpointPlan, scheduled_tokens: Mapping[str, int]) -> None:
         directory = plan.directory
         for req_id, (key, position) in plan.captures.items():
             if self.cache.get(key) is not None or self.cache.gdn_budget <= 0:
+                continue
+            request = self.runner.requests[req_id]
+            if request.num_computed_tokens + scheduled_tokens[req_id] != position:
+                # Async scheduling may correct optimistic lengths after forward.
                 continue
             recurrent, conv = {}, {}
             for caches, block_ids, index in self.state_blocks(req_id, position):
