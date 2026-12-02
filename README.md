@@ -94,11 +94,11 @@ plugin's own `envs` module, mirroring vllm-ascend's names):
 |---|---|---|
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED` | `0` | master switch |
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY` | `fixed_interval` | `fixed_interval` or `hist_exp_decay` |
-| `VLLM_ASCEND_SPARSE_PREFIX_CACHE_CHECKPOINT_INTERVAL` | `256` | fixed spacing in tokens, rounded up to the actual shared KV alignment |
+| `VLLM_ASCEND_SPARSE_PREFIX_CACHE_CHECKPOINT_INTERVAL` | `256` | minimum checkpoint spacing and minimum extra prefix reuse for an additional split, rounded up to the shared KV alignment |
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_KERNEL_BLOCK_SIZE` | `16` | alignment for the standalone placement helper |
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_BIN_SIZE` | `16` | histogram bin size in tokens, combined with the shared KV alignment |
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_NUM_CHECKPOINTS` | `16` | DP checkpoint budget `M` |
-| `VLLM_ASCEND_SPARSE_PREFIX_CACHE_WARMUP_REQUESTS` | `100` | lookups before the first DP solve |
+| `VLLM_ASCEND_SPARSE_PREFIX_CACHE_WARMUP_REQUESTS` | `100` | admitted prefill observations before the first DP solve |
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_GAMMA` | `0.99` | exp-decay drift factor |
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_REPLAN_INTERVAL` | `100` | re-solve cadence |
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_LAPLACE_ALPHA` | `1.0` | total Laplace pseudo-count mass |
@@ -107,10 +107,16 @@ plugin's own `envs` module, mirroring vllm-ascend's names):
 
 ## Monkey-patch design
 
-The scheduler ends prefill chunks at selected checkpoint positions. The V1
-runner captures the resulting GDN recurrent and convolution states after
-forward and stores them in a budgeted CPU cache. The shared directory holds
-vLLM prefix hashes and availability for every TP rank.
+New prefixes use vLLM's native prefill chunks. The runner can capture GDN
+state at their aligned boundaries. When lookup finds an attention overlap
+beyond the restored checkpoint, the scheduler can add one cut at a useful
+position to save that shared prefix. Prefixes whose overlap is already
+covered skip captures on the remaining suffix.
+
+The V1 runner stores recurrent and convolution states in a budgeted CPU
+cache. With pinned memory enabled, it enqueues the layer copies together and
+waits for the D2H transfers before publishing the checkpoint. The shared
+directory holds vLLM prefix hashes and availability for every TP rank.
 
 For a FullAttention overlap of `P` tokens, the scheduler returns the largest
 aligned position `C <= P` that every rank can restore. It pins that checkpoint
@@ -119,14 +125,16 @@ at `C`, and native `align` preprocessing copies that state to the current
 running block. FullAttention KV stays in the vLLM block pool. The native Mamba
 prefix hash cache is bypassed for these engines.
 
-The vLLM prefix hit rate measures reused tokens `C`. The plugin also logs
-FullAttention overlap tokens and reused tokens every 100 cache lookups.
+SparsePC logs lookup overlap, candidate hit tokens, admitted overlap, and
+scheduled restore tokens. The same line includes the deepest restore position
+and counts of additional prefill splits and planned captures. Lookups retried
+before admission can contribute multiple times to candidate hit tokens.
 
 With MTP, the plugin captures committed prompt prefill state and lets native
 GDN handle draft states and acceptance. FullAttention lookup applies vLLM's
-MTP trailing block drop. To exercise a hit, use two prompts sharing at least
-the logged checkpoint interval plus one FullAttention block, with additional
-tokens after that shared prefix.
+MTP trailing block drop. To exercise a hit, use two prompts whose shared prefix
+contains a native or observed checkpoint boundary plus one FullAttention
+block, with additional tokens after that shared prefix.
 
 ## Tests
 

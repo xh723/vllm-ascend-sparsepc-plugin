@@ -84,14 +84,19 @@ def capture_checkpoint_state(
     state_copy_funcs: StateCopyFuncs,
     *,
     device: str | None = None,
+    pinned: bool = False,
 ) -> tuple[dict[int, "torch.Tensor"], dict[int, "torch.Tensor"]]:
     """Extract ``(recurrent_states, conv_states)`` at ``src_block_idx``.
 
     ``kv_caches_by_layer[i]`` is ``(conv_state, ssm_state)`` for GDN layer
     ``i`` (i.e. ``attention.kv_cache[0]`` / ``[1]``), and ``state_copy_funcs``
     is ``(get_conv_copy_spec, get_temporal_copy_spec)``. Returns dicts keyed by
-    the same layer index.
+    the same layer index. With ``pinned=True``, the caller waits for the
+    asynchronous CPU copies before using or publishing the tensors.
     """
+    if pinned:
+        import torch
+
     conv_func, temporal_func = state_copy_funcs
     recurrent: dict[int, "torch.Tensor"] = {}
     conv: dict[int, "torch.Tensor"] = {}
@@ -104,10 +109,20 @@ def capture_checkpoint_state(
         recurrent_view = _view_from_spec(
             ssm_state, temporal_spec.start_addr, temporal_spec.num_elements
         )
-        conv[layer_idx] = conv_view.clone() if device is None else conv_view.to(device, copy=True)
-        recurrent[layer_idx] = (
-            recurrent_view.clone() if device is None else recurrent_view.to(device, copy=True)
-        )
+        if pinned:
+            conv[layer_idx] = torch.empty(
+                conv_view.shape, dtype=conv_view.dtype, device="cpu", pin_memory=True
+            )
+            recurrent[layer_idx] = torch.empty(
+                recurrent_view.shape, dtype=recurrent_view.dtype, device="cpu", pin_memory=True
+            )
+            conv[layer_idx].copy_(conv_view, non_blocking=True)
+            recurrent[layer_idx].copy_(recurrent_view, non_blocking=True)
+        else:
+            conv[layer_idx] = conv_view.clone() if device is None else conv_view.to(device, copy=True)
+            recurrent[layer_idx] = (
+                recurrent_view.clone() if device is None else recurrent_view.to(device, copy=True)
+            )
     return recurrent, conv
 
 
@@ -117,6 +132,8 @@ def restore_checkpoint_state(
     block_ids: list[int],
     dest_block_idx: int,
     state_copy_funcs: StateCopyFuncs,
+    *,
+    non_blocking: bool = False,
 ) -> None:
     """Copy a checkpoint's state into the live block at ``dest_block_idx``."""
     conv_func, temporal_func = state_copy_funcs
@@ -124,11 +141,11 @@ def restore_checkpoint_state(
         conv_spec = conv_func(conv_state, block_ids, dest_block_idx, 1)
         temporal_spec = temporal_func(ssm_state, block_ids, dest_block_idx, 1)
         _view_from_spec(conv_state, conv_spec.start_addr, conv_spec.num_elements).copy_(
-            checkpoint.conv_states[layer_idx]
+            checkpoint.conv_states[layer_idx], non_blocking=non_blocking
         )
         _view_from_spec(
             ssm_state, temporal_spec.start_addr, temporal_spec.num_elements
-        ).copy_(checkpoint.recurrent_states[layer_idx])
+        ).copy_(checkpoint.recurrent_states[layer_idx], non_blocking=non_blocking)
 
 
 class SparsePrefixCacheHook:

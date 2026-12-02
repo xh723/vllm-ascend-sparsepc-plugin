@@ -48,6 +48,7 @@ def capture_in_worker(serialized_plan, rank):
     worker.cache = SparsePrefixCache(plan.budget)
     worker.rank_mask = 1 << rank
     worker.copy_funcs = None
+    worker.pinned_copies = False
     worker.runner = Data(
         requests={"req": Data(num_computed_tokens=512)}, mamba_state_idx={"req": 0}
     )
@@ -57,7 +58,7 @@ def capture_in_worker(serialized_plan, rank):
         return_value=({"gdn": Tensor(plan.budget)}, {}),
     ) as copy:
         worker.capture(plan, {"req": 512})
-        copy.assert_called_once_with({}, [2], 0, None, device="cpu")
+        copy.assert_called_once_with({}, [2], 0, None, device="cpu", pinned=False)
 
 
 class AttentionManager:
@@ -121,6 +122,7 @@ class TestRuntime(TestCase):
                     child.terminate()
                     child.join()
                 child.close()
+            runtime.lookup_snapshot = None
             hits, used = runtime.find_longest_cache_hit(hashes, 1800)
             self.assertEqual((hits, used), (([], []), 0) if rank == 0 else (([1, 2], []), 1024))
         self.assertEqual(runtime.find_longest_cache_hit(hashes, 512), (([], []), 0))
@@ -137,7 +139,9 @@ class TestRuntime(TestCase):
         runtime.positions = [512, 1536]
         hashes = [b"first", b"second", b"third"]
         request = Data(num_prompt_tokens=1800, block_hashes=hashes, has_encoder_inputs=False)
-        self.assertEqual(runtime.limit_prefill(request, 0, 1800), 512)
+        self.assertEqual(runtime.limit_prefill(request, 0, 1800), 1800)
+        runtime.lookup_overlap = 1536
+        runtime.set_request_overlap(request, 512)
         self.assertEqual(runtime.limit_prefill(request, 512, 1288), 1024)
         runtime.lookup_pins = Counter({runtime.key(hashes, 512): 1})
         output = Data(
@@ -151,8 +155,58 @@ class TestRuntime(TestCase):
         plan = runtime.make_plan(output, {"req": request})
         self.assertEqual(plan.restores, {"req": ((0, b"first"), 512)})
         self.assertEqual(plan.captures, {"req": ((0, b"third"), 1536)})
+        self.assertEqual(runtime.dispatched_reused_tokens, 512)
+        self.assertEqual(runtime.admitted_attention_tokens, 1536)
+        self.assertEqual(runtime.prefill_splits, 1)
+        self.assertEqual(runtime.limit_prefill(request, 1536, 264), 264)
         output.num_scheduled_tokens["req"] = 1025
         self.assertEqual(runtime.make_plan(output, {"req": request}).captures, {})
+
+    def test_long_prefill_keeps_native_chunks_and_cuts_only_at_observed_prefix(self):
+        runtime = self.make_scheduler(speculative_tokens=3)
+        runtime.alignment = runtime.interval = runtime.coordinator.hash_block_size = 768
+        hashes = [str(i).encode() for i in range(52)]
+        request = Data(num_prompt_tokens=40000, block_hashes=hashes, has_encoder_inputs=False)
+        output = Data(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=Data(
+                req_ids=["req"], num_computed_tokens=[0], resumed_req_ids=set()
+            ),
+            num_scheduled_tokens={"req": 16128},
+            scheduled_spec_decode_tokens={},
+        )
+        self.assertEqual(runtime.limit_prefill(request, 0, 16128), 16128)
+        plan = runtime.make_plan(output, {"req": request})
+        self.assertEqual(plan.captures["req"][1], 16128)
+
+        runtime.lookup_overlap = 31488
+        runtime.set_request_overlap(request, 0)
+        output.scheduled_cached_reqs.num_computed_tokens = [0]
+        self.assertEqual(runtime.limit_prefill(request, 0, 16128), 16128)
+        self.assertIsNone(runtime.make_plan(output, {"req": request}))
+        output.scheduled_cached_reqs.num_computed_tokens = [16128]
+        output.num_scheduled_tokens["req"] = runtime.limit_prefill(request, 16128, 16128)
+        self.assertEqual(output.num_scheduled_tokens["req"], 15360)
+        self.assertEqual(runtime.make_plan(output, {"req": request}).captures["req"][1], 31488)
+        output.scheduled_cached_reqs.num_computed_tokens = [31488]
+        output.num_scheduled_tokens["req"] = runtime.limit_prefill(request, 31488, 7680)
+        self.assertEqual(output.num_scheduled_tokens["req"], 7680)
+        self.assertIsNone(runtime.make_plan(output, {"req": request}))
+        self.assertEqual(runtime.prefill_splits, 1)
+        self.assertEqual(runtime.planned_captures, 2)
+
+    def test_evicting_a_candidate_invalidates_the_step_snapshot(self):
+        runtime = self.make_scheduler()
+        hashes = [b"first", b"second"]
+        key = runtime.key(hashes, 1024)
+        runtime.directory.workers[key] = runtime.all_workers
+        runtime.lookup_pins = Counter()
+        self.assertEqual(runtime.reserve_hit(hashes, 1024), 1024)
+        runtime.release(runtime.lookup_pins)
+        runtime.lookup_pins.clear()
+        del runtime.directory.workers[key]
+        self.assertEqual(runtime.reserve_hit(hashes, 1024), 0)
+        self.assertEqual(dict(runtime.directory.pins), {})
 
     def test_exponential_placement_replans_and_keeps_existing_hits(self):
         with patch.dict(
@@ -172,9 +226,12 @@ class TestRuntime(TestCase):
         runtime.directory.workers[key] = runtime.all_workers
         runtime.lookup_pins = Counter()
         runtime.find_longest_cache_hit(hashes, 512)
+        self.assertEqual(runtime.tracker.n_obs, 0)
+        runtime.tracker.observe(runtime.lookup_overlap)
         runtime.replan()
         self.assertEqual(runtime.positions, [512])
         runtime.find_longest_cache_hit(hashes, 1536)
+        runtime.tracker.observe(runtime.lookup_overlap)
         runtime.replan()
         self.assertEqual(runtime.positions, [1536])
         self.assertEqual(runtime.find_longest_cache_hit(hashes, 1536)[1], 512)
@@ -242,8 +299,12 @@ class TestRuntime(TestCase):
             req: Data(num_prompt_tokens=1028, block_hashes=hashes, has_encoder_inputs=False)
             for req in ("prompt", "drafts", "short")
         }
+        runtime.lookup_overlap = 512
+        runtime.set_request_overlap(requests["prompt"], 0)
         self.assertEqual(runtime.limit_prefill(requests["prompt"], 0, 1028), 512)
         self.assertEqual(runtime.limit_prefill(requests["prompt"], 508, 520), 520)
+        runtime.lookup_overlap = 1024
+        runtime.set_request_overlap(requests["prompt"], 512)
         self.assertEqual(runtime.limit_prefill(requests["prompt"], 512, 516), 516)
         output = Data(
             scheduled_new_reqs=[],
@@ -304,6 +365,42 @@ class TestRuntime(TestCase):
             copy.assert_not_called()
         self.assertIsNone(worker.cache.get(key))
 
+    def test_worker_waits_for_pinned_copies_before_publishing(self):
+        runtime = self.make_scheduler()
+        key = (0, b"prefix")
+        worker = SparseCacheWorker.__new__(SparseCacheWorker)
+        worker.cache = SparsePrefixCache(16)
+        worker.rank_mask = 1
+        worker.copy_funcs = None
+        worker.pinned_copies = True
+        worker.runner = Data(
+            requests={"req": Data(num_computed_tokens=0)},
+            mamba_state_idx={"req": 0},
+            device="npu:0",
+        )
+        worker.state_blocks = lambda req_id, position: [({}, [2], 0), ({}, [3], 0)]
+        plan = CheckpointPlan({"req": (key, 512)}, {}, runtime.directory, 16)
+        order = []
+
+        def synchronize():
+            self.assertNotIn(key, runtime.directory.workers)
+            order.append("wait")
+
+        def capture(_caches, _block_ids, _index, _copy_funcs, *, device, pinned):
+            self.assertTrue(pinned)
+            self.assertEqual(device, "cpu")
+            order.append("copy")
+            return {len(order): Tensor(4)}, {}
+
+        fake_torch = Data(npu=Data(current_stream=lambda device: Data(synchronize=synchronize)))
+        with (
+            patch.dict(modules, {"torch": fake_torch}),
+            patch("vllm_ascend_sparse_pc.runtime.capture_checkpoint_state", side_effect=capture),
+        ):
+            worker.capture(plan, {"req": 512})
+        self.assertEqual(order, ["copy", "copy", "wait"])
+        self.assertEqual(runtime.directory.workers[key], 1)
+
     def test_mtp_restore_resets_acceptance_only_for_restored_row(self):
         position = 512
         key = (0, b"prefix")
@@ -318,11 +415,13 @@ class TestRuntime(TestCase):
             ),
         )
         worker.copy_funcs = None
+        worker.pinned_copies = True
         worker.state_blocks = lambda req_id, pos: [({}, [12], 0)]
         plan = CheckpointPlan({}, {"restored": (key, position)}, None, 16)
         with patch("vllm_ascend_sparse_pc.runtime.restore_checkpoint_state") as copy:
             worker.restore(plan)
             copy.assert_called_once_with(
-                worker.cache.get(key).checkpoints[position], {}, [12], 0, None
+                worker.cache.get(key).checkpoints[position], {}, [12], 0, None,
+                non_blocking=True,
             )
         self.assertEqual(worker.runner.input_batch.num_accepted_tokens_cpu, [2, 1])

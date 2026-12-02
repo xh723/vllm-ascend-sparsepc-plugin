@@ -33,8 +33,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED": lambda: bool(
         int(os.getenv("VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED", "0"))
     ),
-    # Checkpoint placement strategy. "fixed_interval" (default) places
-    # checkpoints at a fixed token interval and is prefix-consistent.
+    # Runtime placement uses native prefill boundaries for new prefixes.
+    # "fixed_interval" (default) uses the deepest worthwhile aligned overlap.
     # "hist_exp_decay" is the DP-optimal strategy with a cross-process-shared
     # overlap histogram.
     "VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY": lambda: os.getenv(
@@ -66,12 +66,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_SPARSE_PREFIX_CACHE_KERNEL_BLOCK_SIZE": lambda: int(
         os.getenv("VLLM_ASCEND_SPARSE_PREFIX_CACHE_KERNEL_BLOCK_SIZE", "16")
     ),
-    # Fixed interval (tokens) between sparse recurrent-state checkpoints in the
-    # v1 deterministic strategy.
+    # Minimum useful spacing (tokens) between runtime checkpoints. The
+    # standalone placement helper uses the configured fixed interval.
     "VLLM_ASCEND_SPARSE_PREFIX_CACHE_CHECKPOINT_INTERVAL": lambda: int(
         os.getenv("VLLM_ASCEND_SPARSE_PREFIX_CACHE_CHECKPOINT_INTERVAL", "256")
     ),
-    # Number of lookup observations before the first hist_exp_decay solve.
+    # Number of admitted observations before the first hist_exp_decay solve.
     "VLLM_ASCEND_SPARSE_PREFIX_CACHE_WARMUP_REQUESTS": lambda: int(
         os.getenv("VLLM_ASCEND_SPARSE_PREFIX_CACHE_WARMUP_REQUESTS", "100")
     ),

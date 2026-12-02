@@ -237,8 +237,15 @@ def install_sparse_cache(
     original_split = scheduler._mamba_block_aligned_split
     original_schedule = scheduler.schedule
     original_update = scheduler.update_from_output
+    original_lookup = scheduler.kv_cache_manager.get_computed_blocks
     original_reset = scheduler.kv_cache_manager.reset_prefix_cache
     original_shutdown = scheduler.shutdown
+
+    def lookup(request, *args, **kwargs):
+        runtime.lookup_overlap = 0
+        result = original_lookup(request, *args, **kwargs)
+        runtime.set_request_overlap(request, result[1])
+        return result
 
     def split(
         request, num_new_tokens, num_new_local_computed_tokens=0,
@@ -256,6 +263,7 @@ def install_sparse_cache(
 
     def schedule(*args, **kwargs):
         runtime.lookup_pins = Counter()
+        runtime.lookup_snapshot = None
         keep: Counter[CheckpointKey] = Counter()
         try:
             output = original_schedule(*args, **kwargs)
@@ -293,6 +301,7 @@ def install_sparse_cache(
     scheduler._mamba_block_aligned_split = split
     scheduler.schedule = schedule
     scheduler.update_from_output = update
+    scheduler.kv_cache_manager.get_computed_blocks = lookup
     scheduler.kv_cache_manager.reset_prefix_cache = reset
     scheduler.shutdown = shutdown
 

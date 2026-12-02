@@ -60,8 +60,13 @@ class SparseCacheScheduler:
         self.interval = max(1, interval_blocks) * self.alignment
         self.budget = max(0, int(envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_BUDGET_GB * 1024**3))
         self.positions: list[int] = []
-        self.lookups = self.attention_tokens = self.reused_tokens = 0
+        self.lookups = self.attention_tokens = self.candidate_tokens = 0
+        self.admitted_attention_tokens = self.dispatched_reused_tokens = 0
+        self.dispatched_restores = self.max_restore_position = 0
+        self.prefill_splits = self.planned_captures = self.logged_lookups = 0
+        self.lookup_overlap = 0
         self.lookup_pins: Counter[CheckpointKey] | None = None
+        self.lookup_snapshot: dict[CheckpointKey, int] | None = None
         self.generation = 0
         self.tracker = None
         strategy = envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY
@@ -125,17 +130,10 @@ class SparseCacheScheduler:
             if not overlap:
                 break
         hit = self.reserve_hit(block_hashes, overlap)
-        if self.tracker is not None:
-            self.tracker.observe(overlap)
+        self.lookup_overlap = overlap
         self.lookups += 1
         self.attention_tokens += overlap
-        self.reused_tokens += hit
-        if self.lookups % 100 == 0:
-            logger.info(
-                "Sparse prefix cache after %d lookups: attention overlap tokens=%d, "
-                "reused tokens=%d.",
-                self.lookups, self.attention_tokens, self.reused_tokens,
-            )
+        self.candidate_tokens += hit
         hits = [[] for _ in coordinator.kv_cache_config.kv_cache_groups]
         for group_id, (blocks, block_size) in attention_hits.items():
             hits[group_id] = blocks[:hit // block_size]
@@ -145,12 +143,16 @@ class SparseCacheScheduler:
         if overlap < self.alignment or self.lookup_pins is None:
             return 0
         directory = self.directory
-        with directory.lock:
-            available = directory.workers.copy()
-            start = overlap // self.alignment * self.alignment
-            for position in range(start, 0, -self.alignment):
-                key = self.key(block_hashes, position)
-                if available.get(key) == self.all_workers:
+        if self.lookup_snapshot is None:
+            self.lookup_snapshot = directory.workers.copy()
+        start = overlap // self.alignment * self.alignment
+        for position in range(start, 0, -self.alignment):
+            key = self.key(block_hashes, position)
+            if self.lookup_snapshot.get(key) != self.all_workers:
+                continue
+            with directory.lock:
+                # A worker may have evicted the candidate since this step's snapshot.
+                if directory.workers.get(key) == self.all_workers:
                     directory.pins[key] = directory.pins.get(key, 0) + 1
                     self.lookup_pins[key] += 1
                     return position
@@ -173,24 +175,34 @@ class SparseCacheScheduler:
             self.generation += 1
             self.directory.generation.value = self.generation
             self.directory.workers.clear()
+        self.lookup_snapshot = None
+
+    def set_request_overlap(self, request, hit: int) -> None:
+        # Request owns the hint across chunks. A new lookup also resets it on
+        # admission retries or after preemption.
+        request._sparse_pc_overlap = self.lookup_overlap
+        request._sparse_pc_last_checkpoint = hit
+        target = min(self.lookup_overlap, request.num_prompt_tokens)
+        target = target // self.alignment * self.alignment
+        if self.positions:
+            index = bisect_right(self.positions, target)
+            target = self.positions[index - 1] if index else 0
+        request._sparse_pc_target = target if target - hit >= self.interval else 0
 
     def limit_prefill(self, request, start: int, tokens: int) -> int:
-        end = start + tokens
-        if start >= request.num_prompt_tokens or request.has_encoder_inputs:
-            # The scheduler also enforces encoder-input and multimodal boundaries.
+        request._sparse_pc_split_end = 0
+        target = getattr(request, "_sparse_pc_target", 0)
+        if not start < target < start + tokens or request.has_encoder_inputs:
             return tokens
-        if self.positions:
-            index = bisect_right(self.positions, start)
-            if index < len(self.positions):
-                end = min(end, self.positions[index])
-        else:
-            end = min(end, (start // self.interval + 1) * self.interval)
+        # The native chunk stands unless we can materialize a prefix we have
+        # already seen. At most one extra cut is needed for each admission.
         if self.speculative_tokens:
             # Extra splits must not create decode-sized chunks or tails.
             decode_width = self.speculative_tokens + 1
-            if end - start <= decode_width or 0 < request.num_prompt_tokens - end <= decode_width:
+            if target - start <= decode_width or 0 < request.num_prompt_tokens - target <= decode_width:
                 return tokens
-        return end - start
+        request._sparse_pc_split_end = target
+        return target - start
 
     def make_plan(self, output, requests) -> CheckpointPlan | None:
         captures: dict[str, CheckpointLocation] = {}
@@ -205,11 +217,25 @@ class SparseCacheScheduler:
             request = requests[req_id]
             start = starts[req_id]
             end = start + tokens
-            if start > 0 and (req_id in new_starts or req_id in cached.resumed_req_ids):
-                key = self.key(request.block_hashes, start)
-                if not self.lookup_pins or self.lookup_pins[key] == 0:
-                    raise RuntimeError("Sparse prefix cache scheduled an unreserved checkpoint")
-                restores[req_id] = key, start
+            overlap = getattr(request, "_sparse_pc_overlap", 0)
+            if req_id in new_starts or req_id in cached.resumed_req_ids:
+                if start > 0:
+                    key = self.key(request.block_hashes, start)
+                    if not self.lookup_pins or self.lookup_pins[key] == 0:
+                        raise RuntimeError("Sparse prefix cache scheduled an unreserved checkpoint")
+                    restores[req_id] = key, start
+                    self.dispatched_restores += 1
+                    self.max_restore_position = max(self.max_restore_position, start)
+                self.admitted_attention_tokens += overlap
+                self.dispatched_reused_tokens += start
+                if self.tracker is not None:
+                    self.tracker.observe(overlap)
+            target = getattr(request, "_sparse_pc_target", 0)
+            last_checkpoint = getattr(request, "_sparse_pc_last_checkpoint", 0)
+            if end == getattr(request, "_sparse_pc_split_end", 0):
+                self.prefill_splits += 1
+            if target and end >= target:
+                request._sparse_pc_target = 0
             if (
                 tokens > 0
                 and end <= request.num_prompt_tokens
@@ -218,9 +244,23 @@ class SparseCacheScheduler:
                 # metadata in a mixed batch and write state into draft slots.
                 and (not self.speculative_tokens or tokens > self.speculative_tokens + 1)
                 and end % self.alignment == 0
-                and (end in self.positions if self.positions else end % self.interval == 0)
+                and (end == target or (not overlap and end - last_checkpoint >= self.interval))
             ):
                 captures[req_id] = self.key(request.block_hashes, end), end
+                request._sparse_pc_last_checkpoint = end
+        self.planned_captures += len(captures)
+        if self.lookups - self.logged_lookups >= 100:
+            self.logged_lookups = self.lookups
+            logger.info(
+                "Sparse prefix cache after %d lookups: attention overlap tokens=%d, "
+                "candidate hit tokens=%d, admitted overlap tokens=%d, "
+                "scheduled restore tokens=%d, restores=%d, max restore position=%d, "
+                "extra prefill splits=%d, planned captures=%d.",
+                self.lookups, self.attention_tokens, self.candidate_tokens,
+                self.admitted_attention_tokens, self.dispatched_reused_tokens,
+                self.dispatched_restores, self.max_restore_position,
+                self.prefill_splits, self.planned_captures,
+            )
         if captures or restores:
             return CheckpointPlan(captures, restores, self.directory, self.budget)
         return None
@@ -250,6 +290,7 @@ class SparseCacheWorker:
         self.cache = SparsePrefixCache(budget)
         self.rank_mask = 1 << get_tensor_model_parallel_rank()
         self.copy_funcs = runner.model.get_mamba_state_copy_func()
+        self.pinned_copies = runner.device.type == "npu" and runner.pin_memory
         self.groups = {}
         layer_index = 0
         for group_id, group in enumerate(runner.kv_cache_config.kv_cache_groups):
@@ -259,7 +300,10 @@ class SparseCacheWorker:
                 layer_index += len(layers)
         if not self.groups:
             raise RuntimeError("Sparse prefix cache worker has no GDN cache groups")
-        logger.info("Sparse prefix cache worker enabled (CPU budget=%d bytes).", budget)
+        logger.info(
+            "Sparse prefix cache worker enabled (CPU budget=%d bytes, pinned copies=%s).",
+            budget, self.pinned_copies,
+        )
 
     def state_blocks(self, req_id: str, position: int):
         request = self.runner.requests[req_id]
@@ -279,6 +323,8 @@ class SparseCacheWorker:
 
     def restore(self, plan: CheckpointPlan) -> None:
         batch = self.runner.input_batch
+        # The native align copy follows on the same stream. The scheduler keeps
+        # the source checkpoint pinned until the dispatched step finishes.
         for req_id, (key, position) in plan.restores.items():
             store = self.cache.get(key)
             if store is None:
@@ -287,7 +333,10 @@ class SparseCacheWorker:
                 raise RuntimeError(f"Sparse GDN restore boundary changed at token {position}")
             checkpoint = store.checkpoints[position]
             for caches, block_ids, index in self.state_blocks(req_id, position):
-                restore_checkpoint_state(checkpoint, caches, block_ids, index, self.copy_funcs)
+                restore_checkpoint_state(
+                    checkpoint, caches, block_ids, index, self.copy_funcs,
+                    non_blocking=self.pinned_copies,
+                )
             # The checkpoint is a committed state in the base slot. A previous
             # decode row's acceptance offset would select uninitialized slots.
             batch.num_accepted_tokens_cpu[batch.req_id_to_index[req_id]] = 1
@@ -306,10 +355,16 @@ class SparseCacheWorker:
                 if index != self.runner.mamba_state_idx.get(req_id):
                     raise RuntimeError(f"GDN running state does not end at token {position}")
                 recurrent_part, conv_part = capture_checkpoint_state(
-                    caches, block_ids, index, self.copy_funcs, device="cpu"
+                    caches, block_ids, index, self.copy_funcs,
+                    device="cpu", pinned=self.pinned_copies,
                 )
                 recurrent.update(recurrent_part)
                 conv.update(conv_part)
+            if self.pinned_copies:
+                import torch
+
+                # Publish only after all layer copies have completed.
+                torch.npu.current_stream(self.runner.device).synchronize()
             checkpoint = RecurrentCheckpoint(position, recurrent, conv)
             with directory.lock:
                 if key[0] != directory.generation.value:
