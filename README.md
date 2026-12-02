@@ -93,6 +93,7 @@ plugin's own `envs` module, mirroring vllm-ascend's names):
 | Variable | Default | Meaning |
 |---|---|---|
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED` | `0` | master switch |
+| `VLLM_ASCEND_SPARSE_PREFIX_CACHE_GDN_FLOAT_ARGSORT` | `0` | use FP32 keys for the GDN mixed-batch Boolean-mask sort. Applies with either setting of the master switch |
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY` | `fixed_interval` | `fixed_interval` or `hist_exp_decay` |
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_CHECKPOINT_INTERVAL` | `256` | minimum checkpoint spacing and minimum extra prefix reuse for an additional split, rounded up to the shared KV alignment |
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_KERNEL_BLOCK_SIZE` | `16` | alignment for the standalone placement helper |
@@ -107,16 +108,20 @@ plugin's own `envs` module, mirroring vllm-ascend's names):
 
 ## Monkey-patch design
 
-New prefixes use vLLM's native prefill chunks. The runner can capture GDN
-state at their aligned boundaries. When lookup finds an attention overlap
-beyond the restored checkpoint, the scheduler can add one cut at a useful
-position to save that shared prefix. Prefixes whose overlap is already
-covered skip captures on the remaining suffix.
+New prefixes use vLLM's native prefill chunks and can capture one checkpoint
+at the first eligible aligned boundary per admission. When lookup finds an
+attention overlap beyond the restored checkpoint, the scheduler can add one
+cut to save that shared prefix. Prefixes whose overlap is already covered skip
+captures on the remaining suffix.
 
 The V1 runner stores recurrent and convolution states in a budgeted CPU
-cache. With pinned memory enabled, it enqueues the layer copies together and
-waits for the D2H transfers before publishing the checkpoint. The shared
-directory holds vLLM prefix hashes and availability for every TP rank.
+cache. Previously restored checkpoints and checkpoints captured at observed
+shared prefixes receive priority in the CPU cache. The shared entries normally
+occupy at most 75% of each worker's budget. A single larger entry can use up to
+the full budget. With pinned memory enabled, the runner enqueues the layer
+copies together and waits for the D2H transfers before publishing the
+checkpoint. The shared directory holds vLLM prefix hashes and availability for
+every TP rank.
 
 For a FullAttention overlap of `P` tokens, the scheduler returns the largest
 aligned position `C <= P` that every rank can restore. It pins that checkpoint
@@ -129,12 +134,18 @@ SparsePC logs lookup overlap, candidate hit tokens, admitted overlap, and
 scheduled restore tokens. The same line includes the deepest restore position
 and counts of additional prefill splits and planned captures. Lookups retried
 before admission can contribute multiple times to candidate hit tokens.
+Worker logs report copied bytes, elapsed time for checkpoint capture and
+copy completion, and evictions every 32 capture plans.
 
 With MTP, the plugin captures committed prompt prefill state and lets native
 GDN handle draft states and acceptance. FullAttention lookup applies vLLM's
 MTP trailing block drop. To exercise a hit, use two prompts whose shared prefix
 contains a native or observed checkpoint boundary plus one FullAttention
 block, with additional tokens after that shared prefix.
+
+For an ArgSort A/B test, keep SparsePC fixed and toggle
+`VLLM_ASCEND_SPARSE_PREFIX_CACHE_GDN_FLOAT_ARGSORT`. Keep the same value in
+both arms when comparing SparsePC against native prefix caching.
 
 ## Tests
 

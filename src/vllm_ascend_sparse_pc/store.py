@@ -23,6 +23,7 @@ placement is trying to shrink.
 
 from collections import OrderedDict
 from collections.abc import Collection, Hashable
+from itertools import chain
 
 from vllm_ascend_sparse_pc.checkpoint import (
     PrefixCheckpointStore,
@@ -45,7 +46,7 @@ def _truncate_gdn(
 
 
 class SparsePrefixCache:
-    """FIFO cache of sparse recurrent checkpoints under a GDN byte budget.
+    """Budgeted checkpoint cache with optional retention for reused prefixes.
 
     Entries are keyed by an opaque hashable prefix identity. Lookup returns
     the nearest checkpoint at or before ``seq_len``.
@@ -60,36 +61,75 @@ class SparsePrefixCache:
         self.entries: OrderedDict[Hashable, tuple[PrefixCheckpointStore, int]] = (
             OrderedDict()
         )
+        self.reused: OrderedDict[Hashable, int] = OrderedDict()
+        self.reused_bytes = 0
+
+    def mark_reused(self, key: Hashable) -> None:
+        """Refresh a shared checkpoint, leaving budget for new prefixes."""
+        size = self.entries[key][1]
+        if key in self.reused:
+            self.reused.move_to_end(key)
+            return
+        self.reused[key] = size
+        self.reused_bytes += size
+        reuse_budget = max(size, self.gdn_budget * 3 // 4)
+        while self.reused_bytes > reuse_budget:
+            _, demoted_size = self.reused.popitem(last=False)
+            self.reused_bytes -= demoted_size
+
+    def _evictions(
+        self, key: Hashable, size: int, protected: Collection[Hashable],
+        shared: bool,
+    ) -> list[Hashable] | None:
+        if size <= 0 or size > self.gdn_budget or key in protected:
+            return None
+        previous_bytes = self.entries[key][1] if key in self.entries else 0
+        needed = self.gdn_used - previous_bytes + size - self.gdn_budget
+        if needed <= 0:
+            return []
+        candidates = (key for key in self.entries if key not in self.reused)
+        if shared:
+            candidates = chain(candidates, self.reused)
+        evicted = []
+        for candidate in candidates:
+            if candidate == key or candidate in protected:
+                continue
+            evicted.append(candidate)
+            needed -= self.entries[candidate][1]
+            if needed <= 0:
+                return evicted
+        return None
+
+    def can_admit(
+        self, key: Hashable, size: int, protected: Collection[Hashable], *, shared: bool,
+    ) -> bool:
+        return self._evictions(key, size, protected, shared) is not None
 
     def put(
         self,
         key: Hashable,
         store: PrefixCheckpointStore,
         protected: Collection[Hashable] = (),
+        *,
+        shared: bool = False,
     ) -> list[Hashable]:
         """Insert a store and report evictions. Protected entries stay live."""
         _truncate_gdn(store, self.gdn_budget)
         gdn_b = store.gdn_bytes()
-        if not gdn_b or key in protected:
+        evicted = self._evictions(key, gdn_b, protected, shared)
+        if evicted is None:
             return []
-        previous_bytes = self.entries[key][1] if key in self.entries else 0
-        needed = self.gdn_used - previous_bytes + gdn_b - self.gdn_budget
-        evicted = []
-        if needed > 0:
-            for candidate, (_, size) in self.entries.items():
-                if candidate == key or candidate in protected:
-                    continue
-                evicted.append(candidate)
-                needed -= size
-                if needed <= 0:
-                    break
-            if needed > 0:
-                return []
         for candidate in evicted:
             self.gdn_used -= self.entries.pop(candidate)[1]
-        self.entries.pop(key, None)
+            self.reused_bytes -= self.reused.pop(candidate, 0)
+        previous = self.entries.pop(key, None)
+        if previous is not None:
+            self.gdn_used -= previous[1]
+            self.reused_bytes -= self.reused.pop(key, 0)
         self.entries[key] = (store, gdn_b)
-        self.gdn_used += gdn_b - previous_bytes
+        self.gdn_used += gdn_b
+        if shared:
+            self.mark_reused(key)
         return evicted
 
     def get(self, key: Hashable) -> PrefixCheckpointStore | None:

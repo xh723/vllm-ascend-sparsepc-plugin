@@ -7,9 +7,10 @@ import logging
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import lcm
 from multiprocessing import get_context
+from time import perf_counter
 from typing import Any
 
 from vllm_ascend_sparse_pc import envs
@@ -44,6 +45,7 @@ class CheckpointPlan:
     restores: dict[str, CheckpointLocation]
     directory: CheckpointDirectory
     budget: int
+    shared_captures: set[CheckpointKey] = field(default_factory=set)
 
 
 class SparseCacheScheduler:
@@ -67,6 +69,7 @@ class SparseCacheScheduler:
         self.lookup_overlap = 0
         self.lookup_pins: Counter[CheckpointKey] | None = None
         self.lookup_snapshot: dict[CheckpointKey, int] | None = None
+        self.pending_captures: set[CheckpointKey] = set()
         self.generation = 0
         self.tracker = None
         strategy = envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY
@@ -176,6 +179,7 @@ class SparseCacheScheduler:
             self.directory.generation.value = self.generation
             self.directory.workers.clear()
         self.lookup_snapshot = None
+        self.pending_captures.clear()
 
     def set_request_overlap(self, request, hit: int) -> None:
         # Request owns the hint across chunks. A new lookup also resets it on
@@ -194,6 +198,11 @@ class SparseCacheScheduler:
         target = getattr(request, "_sparse_pc_target", 0)
         if not start < target < start + tokens or request.has_encoder_inputs:
             return tokens
+        key = self.key(request.block_hashes, target)
+        if key in self.pending_captures:
+            return tokens
+        if self.lookup_snapshot is not None and self.lookup_snapshot.get(key) == self.all_workers:
+            return tokens
         # The native chunk stands unless we can materialize a prefix we have
         # already seen. At most one extra cut is needed for each admission.
         if self.speculative_tokens:
@@ -207,6 +216,7 @@ class SparseCacheScheduler:
     def make_plan(self, output, requests) -> CheckpointPlan | None:
         captures: dict[str, CheckpointLocation] = {}
         restores: dict[str, CheckpointLocation] = {}
+        shared_captures: set[CheckpointKey] = set()
         cached = output.scheduled_cached_reqs
         starts = dict(zip(cached.req_ids, cached.num_computed_tokens))
         new_starts = {
@@ -244,10 +254,20 @@ class SparseCacheScheduler:
                 # metadata in a mixed batch and write state into draft slots.
                 and (not self.speculative_tokens or tokens > self.speculative_tokens + 1)
                 and end % self.alignment == 0
-                and (end == target or (not overlap and end - last_checkpoint >= self.interval))
+                and (end == target or (not overlap and not last_checkpoint and end >= self.interval))
             ):
-                captures[req_id] = self.key(request.block_hashes, end), end
                 request._sparse_pc_last_checkpoint = end
+                key = self.key(request.block_hashes, end)
+                if self.lookup_snapshot is None:
+                    self.lookup_snapshot = self.directory.workers.copy()
+                if (
+                    key not in self.pending_captures
+                    and self.lookup_snapshot.get(key) != self.all_workers
+                ):
+                    captures[req_id] = key, end
+                    self.pending_captures.add(key)
+                    if end == target:
+                        shared_captures.add(key)
         self.planned_captures += len(captures)
         if self.lookups - self.logged_lookups >= 100:
             self.logged_lookups = self.lookups
@@ -262,8 +282,11 @@ class SparseCacheScheduler:
                 self.prefill_splits, self.planned_captures,
             )
         if captures or restores:
-            return CheckpointPlan(captures, restores, self.directory, self.budget)
+            return CheckpointPlan(captures, restores, self.directory, self.budget, shared_captures)
         return None
+
+    def finish_captures(self, plan: CheckpointPlan) -> None:
+        self.pending_captures.difference_update(key for key, _ in plan.captures.values())
 
     def replan(self) -> None:
         tracker = self.tracker
@@ -292,17 +315,25 @@ class SparseCacheWorker:
         self.copy_funcs = runner.model.get_mamba_state_copy_func()
         self.pinned_copies = runner.device.type == "npu" and runner.pin_memory
         self.groups = {}
+        self.checkpoint_bytes = 0
+        self.capture_attempts = self.captured_bytes = self.capture_evictions = 0
+        self.copy_seconds = 0.0
+        context = runner.compilation_config.static_forward_context
         layer_index = 0
         for group_id, group in enumerate(runner.kv_cache_config.kv_cache_groups):
             if isinstance(group.kv_cache_spec, MambaSpec):
                 layers = list(enumerate(group.layer_names, start=layer_index))
                 self.groups[group_id] = group.kv_cache_spec, layers
                 layer_index += len(layers)
+                for layer_name in group.layer_names:
+                    for state in context[layer_name].kv_cache:
+                        self.checkpoint_bytes += state[0].numel() * state.element_size()
         if not self.groups:
             raise RuntimeError("Sparse prefix cache worker has no GDN cache groups")
         logger.info(
-            "Sparse prefix cache worker enabled (CPU budget=%d bytes, pinned copies=%s).",
-            budget, self.pinned_copies,
+            "Sparse prefix cache worker enabled (CPU budget=%d bytes, "
+            "bytes per checkpoint=%d, pinned copies=%s).",
+            budget, self.checkpoint_bytes, self.pinned_copies,
         )
 
     def state_blocks(self, req_id: str, position: int):
@@ -340,44 +371,73 @@ class SparseCacheWorker:
             # The checkpoint is a committed state in the base slot. A previous
             # decode row's acceptance offset would select uninitialized slots.
             batch.num_accepted_tokens_cpu[batch.req_id_to_index[req_id]] = 1
+            self.cache.mark_reused(key)
 
     def capture(self, plan: CheckpointPlan, scheduled_tokens: Mapping[str, int]) -> None:
-        directory = plan.directory
         for req_id, (key, position) in plan.captures.items():
-            if self.cache.get(key) is not None or self.cache.gdn_budget <= 0:
-                continue
-            request = self.runner.requests[req_id]
-            if request.num_computed_tokens + scheduled_tokens[req_id] != position:
-                # Async scheduling may correct optimistic lengths after forward.
-                continue
-            recurrent, conv = {}, {}
-            for caches, block_ids, index in self.state_blocks(req_id, position):
-                if index != self.runner.mamba_state_idx.get(req_id):
-                    raise RuntimeError(f"GDN running state does not end at token {position}")
-                recurrent_part, conv_part = capture_checkpoint_state(
-                    caches, block_ids, index, self.copy_funcs,
-                    device="cpu", pinned=self.pinned_copies,
+            self._capture_one(
+                req_id, key, position, scheduled_tokens[req_id], plan,
+            )
+            self.capture_attempts += 1
+            if self.capture_attempts % 32 == 0:
+                logger.info(
+                    "Sparse prefix cache worker rank_mask=%d after %d capture plans: "
+                    "copied CPU bytes=%d, copy seconds=%.3f, evictions=%d, "
+                    "retained bytes=%d, shared bytes=%d, bytes per checkpoint=%d.",
+                    self.rank_mask, self.capture_attempts, self.captured_bytes,
+                    self.copy_seconds, self.capture_evictions, self.cache.gdn_used,
+                    self.cache.reused_bytes, self.checkpoint_bytes,
                 )
-                recurrent.update(recurrent_part)
-                conv.update(conv_part)
-            if self.pinned_copies:
-                import torch
 
-                # Publish only after all layer copies have completed.
-                torch.npu.current_stream(self.runner.device).synchronize()
-            checkpoint = RecurrentCheckpoint(position, recurrent, conv)
+    def _capture_one(
+        self, req_id: str, key: CheckpointKey, position: int, tokens: int, plan: CheckpointPlan,
+    ) -> None:
+        directory = plan.directory
+        shared = key in plan.shared_captures
+        if self.cache.get(key) is not None:
+            if shared:
+                self.cache.mark_reused(key)
+            return
+        if self.runner.requests[req_id].num_computed_tokens + tokens != position:
+            # Async scheduling may correct optimistic lengths after forward.
+            return
+        if self.cache.gdn_used + self.checkpoint_bytes > self.cache.gdn_budget:
             with directory.lock:
-                if key[0] != directory.generation.value:
-                    continue
-                evicted = self.cache.put(
-                    key, PrefixCheckpointStore({position: checkpoint}),
-                    protected=directory.pins.copy(),
-                )
-                for old_key in evicted:
-                    workers = directory.workers.get(old_key, 0) & ~self.rank_mask
-                    if workers:
-                        directory.workers[old_key] = workers
-                    else:
-                        directory.workers.pop(old_key, None)
-                if self.cache.get(key) is not None:
-                    directory.workers[key] = directory.workers.get(key, 0) | self.rank_mask
+                if not self.cache.can_admit(
+                    key, self.checkpoint_bytes, directory.pins.copy(), shared=shared,
+                ):
+                    return
+        started = perf_counter()
+        recurrent, conv = {}, {}
+        for caches, block_ids, index in self.state_blocks(req_id, position):
+            if index != self.runner.mamba_state_idx.get(req_id):
+                raise RuntimeError(f"GDN running state does not end at token {position}")
+            recurrent_part, conv_part = capture_checkpoint_state(
+                caches, block_ids, index, self.copy_funcs, device="cpu", pinned=self.pinned_copies,
+            )
+            recurrent.update(recurrent_part)
+            conv.update(conv_part)
+        if self.pinned_copies:
+            import torch
+
+            # Publish only after all layer copies have completed.
+            torch.npu.current_stream(self.runner.device).synchronize()
+        self.copy_seconds += perf_counter() - started
+        checkpoint = RecurrentCheckpoint(position, recurrent, conv)
+        self.captured_bytes += checkpoint.num_bytes()
+        with directory.lock:
+            if key[0] != directory.generation.value:
+                return
+            evicted = self.cache.put(
+                key, PrefixCheckpointStore({position: checkpoint}),
+                protected=directory.pins.copy(), shared=shared,
+            )
+            for old_key in evicted:
+                workers = directory.workers.get(old_key, 0) & ~self.rank_mask
+                if workers:
+                    directory.workers[old_key] = workers
+                else:
+                    directory.workers.pop(old_key, None)
+            if self.cache.get(key) is not None:
+                directory.workers[key] = directory.workers.get(key, 0) | self.rank_mask
+        self.capture_evictions += len(evicted)

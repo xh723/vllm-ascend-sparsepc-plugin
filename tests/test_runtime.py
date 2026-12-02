@@ -11,9 +11,12 @@ from types import SimpleNamespace as Data
 from unittest import TestCase
 from unittest.mock import patch
 
+import numpy as np
+
 from vllm_ascend_sparse_pc.checkpoint import PrefixCheckpointStore, RecurrentCheckpoint
 from vllm_ascend_sparse_pc.patch import (
     _patch_mamba_manager,
+    _patch_gdn_mask_argsort,
     _patch_model_runner,
     _supported_speculative_tokens,
 )
@@ -42,13 +45,21 @@ def snapshot(position, size):
     )
 
 
-def capture_in_worker(serialized_plan, rank):
-    plan = loads(serialized_plan)
+def fake_capture_worker(budget, rank, checkpoint_bytes):
     worker = SparseCacheWorker.__new__(SparseCacheWorker)
-    worker.cache = SparsePrefixCache(plan.budget)
+    worker.cache = SparsePrefixCache(budget)
     worker.rank_mask = 1 << rank
+    worker.checkpoint_bytes = checkpoint_bytes
+    worker.capture_attempts = worker.captured_bytes = worker.capture_evictions = 0
+    worker.copy_seconds = 0.0
     worker.copy_funcs = None
     worker.pinned_copies = False
+    return worker
+
+
+def capture_in_worker(serialized_plan, rank):
+    plan = loads(serialized_plan)
+    worker = fake_capture_worker(plan.budget, rank, plan.budget)
     worker.runner = Data(
         requests={"req": Data(num_computed_tokens=512)}, mamba_state_idx={"req": 0}
     )
@@ -102,6 +113,19 @@ class TestRuntime(TestCase):
         self.assertEqual(cache.gdn_used, 10)
         cache.put("oversized", snapshot(512, 11))
         self.assertNotIn("oversized", cache.entries)
+
+    def test_cold_captures_preserve_recent_shared_checkpoints_and_pins(self):
+        cache = SparsePrefixCache(16)
+        cache.put("popular", snapshot(512, 8))
+        cache.mark_reused("popular")
+        cache.put("cold", snapshot(512, 8))
+        self.assertFalse(cache.can_admit("next", 8, {"cold"}, shared=False))
+        self.assertEqual(cache.put("next", snapshot(512, 8)), ["cold"])
+        self.assertEqual(cache.put("observed", snapshot(512, 8), shared=True), ["next"])
+        self.assertEqual(list(cache.reused), ["observed"])
+        self.assertEqual(cache.put("other", snapshot(512, 8)), ["popular"])
+        self.assertEqual(cache.gdn_used, 16)
+        self.assertEqual(cache.reused_bytes, 8)
 
     def test_resume_requires_all_ranks_and_trims_attention(self):
         runtime = self.make_scheduler()
@@ -194,6 +218,29 @@ class TestRuntime(TestCase):
         self.assertIsNone(runtime.make_plan(output, {"req": request}))
         self.assertEqual(runtime.prefill_splits, 1)
         self.assertEqual(runtime.planned_captures, 2)
+
+    def test_cold_request_admits_one_capture_and_pending_keys_deduplicate(self):
+        runtime = self.make_scheduler()
+        request = Data(
+            num_prompt_tokens=2048, block_hashes=[b"a", b"b", b"c", b"d"],
+            has_encoder_inputs=False,
+        )
+        another = Data(**vars(request))
+        output = Data(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=Data(
+                req_ids=["req"], num_computed_tokens=[0], resumed_req_ids=set()
+            ),
+            num_scheduled_tokens={"req": 512},
+            scheduled_spec_decode_tokens={},
+        )
+        plan = runtime.make_plan(output, {"req": request})
+        self.assertEqual(plan.captures["req"][1], 512)
+        self.assertIsNone(runtime.make_plan(output, {"req": another}))
+        runtime.finish_captures(plan)
+        output.scheduled_cached_reqs.num_computed_tokens = [512]
+        self.assertIsNone(runtime.make_plan(output, {"req": request}))
+        self.assertEqual(runtime.planned_captures, 1)
 
     def test_evicting_a_candidate_invalidates_the_step_snapshot(self):
         runtime = self.make_scheduler()
@@ -355,8 +402,7 @@ class TestRuntime(TestCase):
         self.assertEqual(order, ["input prep", "restore", "native align copy", "capture"])
 
     def test_mtp_does_not_publish_a_corrected_optimistic_boundary(self):
-        worker = SparseCacheWorker.__new__(SparseCacheWorker)
-        worker.cache = SparsePrefixCache(16)
+        worker = fake_capture_worker(16, 0, 8)
         worker.runner = Data(requests={"req": Data(num_computed_tokens=509)})
         key = (0, b"prefix")
         plan = CheckpointPlan({"req": (key, 1024)}, {}, None, 16)
@@ -368,10 +414,7 @@ class TestRuntime(TestCase):
     def test_worker_waits_for_pinned_copies_before_publishing(self):
         runtime = self.make_scheduler()
         key = (0, b"prefix")
-        worker = SparseCacheWorker.__new__(SparseCacheWorker)
-        worker.cache = SparsePrefixCache(16)
-        worker.rank_mask = 1
-        worker.copy_funcs = None
+        worker = fake_capture_worker(16, 0, 8)
         worker.pinned_copies = True
         worker.runner = Data(
             requests={"req": Data(num_computed_tokens=0)},
@@ -400,6 +443,49 @@ class TestRuntime(TestCase):
             worker.capture(plan, {"req": 512})
         self.assertEqual(order, ["copy", "copy", "wait"])
         self.assertEqual(runtime.directory.workers[key], 1)
+
+    def test_worker_skips_device_copy_when_only_shared_checkpoints_would_fit(self):
+        runtime = self.make_scheduler()
+        worker = fake_capture_worker(16, 0, 8)
+        worker.cache.put("warm", snapshot(512, 12), shared=True)
+        worker.cache.put("cold", snapshot(512, 4))
+        worker.runner = Data(requests={"req": Data(num_computed_tokens=0)})
+        plan = CheckpointPlan({"req": ((0, b"candidate"), 512)}, {}, runtime.directory, 16)
+        with patch("vllm_ascend_sparse_pc.runtime.capture_checkpoint_state") as copy:
+            worker.capture(plan, {"req": 512})
+            copy.assert_not_called()
+        self.assertEqual(worker.captured_bytes, 0)
+        self.assertEqual(list(worker.cache.entries), ["warm", "cold"])
+
+    def test_fp32_argsort_preserves_stable_boolean_partition(self):
+        class Keys:
+            def __init__(self, data):
+                self.data = data
+
+            def add_(self, data, alpha):
+                self.data += data * alpha
+
+        boolean = object()
+        float32 = np.float32
+        fake_torch = Data(
+            bool=boolean, float32=float32,
+            arange=lambda count, **kw: Keys(np.arange(count, dtype=kw["dtype"])),
+            argsort=lambda keys: np.argsort(keys.data, kind="quicksort"),
+        )
+        builder = Data(_stable_argsort_for_npu=lambda mask: "original")
+        with patch.dict(modules, {
+            "torch": fake_torch,
+            "vllm_ascend.ops": Data(gdn_attn_builder=builder),
+        }):
+            _patch_gdn_mask_argsort()
+        data = np.array([True, False, True, False, False, True])
+        mask = Data(
+            device=Data(type="npu"), dtype=boolean, ndim=1, numel=lambda: data.size,
+            to=lambda dtype: data.astype(dtype),
+        )
+        self.assertEqual(builder._stable_argsort_for_npu(mask).tolist(), [1, 3, 4, 0, 2, 5])
+        mask.dtype = np.int64
+        self.assertEqual(builder._stable_argsort_for_npu(mask), "original")
 
     def test_mtp_restore_resets_acceptance_only_for_restored_row(self):
         position = 512

@@ -283,7 +283,8 @@ def install_sparse_cache(
             return original_update(scheduler_output, *args, **kwargs)
         finally:
             plan = getattr(scheduler_output, "sparse_pc_plan", None)
-            if plan is not None and plan.restores:
+            if plan is not None:
+                runtime.finish_captures(plan)
                 runtime.release(Counter(key for key, _ in plan.restores.values()))
 
     def reset(*args, **kwargs):
@@ -338,12 +339,40 @@ def _patch_model_runner() -> None:
     NPUModelRunner._prepare_inputs = prepare
 
 
+def _patch_gdn_mask_argsort() -> None:
+    import torch
+    from vllm_ascend.ops import gdn_attn_builder
+
+    original = gdn_attn_builder._stable_argsort_for_npu
+
+    def argsort(mask):
+        count = mask.numel()
+        if (
+            mask.device.type != "npu" or mask.dtype != torch.bool
+            or mask.ndim != 1 or count > 2**23
+        ):
+            return original(mask)
+        # Unique, exactly representable keys partition false/true tokens and
+        # preserve their original order even if the NPU sort is unstable.
+        keys = torch.arange(count, device=mask.device, dtype=torch.float32)
+        keys.add_(mask.to(torch.float32), alpha=count)
+        return torch.argsort(keys)
+
+    gdn_attn_builder._stable_argsort_for_npu = argsort
+    logger.info("SparsePC: FP32 ArgSort keys enabled for GDN token masks.")
+
+
 def apply() -> None:
     """Install the runtime hooks once in each vLLM process."""
-    if not envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED:
+    patches = []
+    if envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED:
+        patches.extend((("scheduler", _patch_scheduler), ("runner", _patch_model_runner)))
+    if envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_GDN_FLOAT_ARGSORT:
+        patches.append(("GDN mask argsort", _patch_gdn_mask_argsort))
+    if not patches:
         return
     _preimport_ascend_ops()
-    for name, patch in (("scheduler", _patch_scheduler), ("runner", _patch_model_runner)):
+    for name, patch in patches:
         if name in _APPLIED:
             continue
         try:
