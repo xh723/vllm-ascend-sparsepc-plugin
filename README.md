@@ -93,7 +93,6 @@ plugin's own `envs` module, mirroring vllm-ascend's names):
 | Variable | Default | Meaning |
 |---|---|---|
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED` | `0` | master switch |
-| `VLLM_ASCEND_SPARSE_PREFIX_CACHE_GDN_FLOAT_ARGSORT` | `0` | use FP32 keys for the GDN mixed-batch Boolean-mask sort. Applies with either setting of the master switch |
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY` | `fixed_interval` | `fixed_interval` or `hist_exp_decay` |
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_CHECKPOINT_INTERVAL` | `256` | minimum checkpoint spacing and minimum extra prefix reuse for an additional split, rounded up to the shared KV alignment |
 | `VLLM_ASCEND_SPARSE_PREFIX_CACHE_KERNEL_BLOCK_SIZE` | `16` | alignment for the standalone placement helper |
@@ -142,10 +141,6 @@ GDN handle draft states and acceptance. FullAttention lookup applies vLLM's
 MTP trailing block drop. To exercise a hit, use two prompts whose shared prefix
 contains a native or observed checkpoint boundary plus one FullAttention
 block, with additional tokens after that shared prefix.
-
-For an ArgSort A/B test, keep SparsePC fixed and toggle
-`VLLM_ASCEND_SPARSE_PREFIX_CACHE_GDN_FLOAT_ARGSORT`. Keep the same value in
-both arms when comparing SparsePC against native prefix caching.
 
 ## Tests
 

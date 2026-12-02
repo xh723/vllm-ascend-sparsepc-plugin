@@ -11,12 +11,9 @@ from types import SimpleNamespace as Data
 from unittest import TestCase
 from unittest.mock import patch
 
-import numpy as np
-
 from vllm_ascend_sparse_pc.checkpoint import PrefixCheckpointStore, RecurrentCheckpoint
 from vllm_ascend_sparse_pc.patch import (
     _patch_mamba_manager,
-    _patch_gdn_mask_argsort,
     _patch_model_runner,
     _supported_speculative_tokens,
 )
@@ -456,36 +453,6 @@ class TestRuntime(TestCase):
             copy.assert_not_called()
         self.assertEqual(worker.captured_bytes, 0)
         self.assertEqual(list(worker.cache.entries), ["warm", "cold"])
-
-    def test_fp32_argsort_preserves_stable_boolean_partition(self):
-        class Keys:
-            def __init__(self, data):
-                self.data = data
-
-            def add_(self, data, alpha):
-                self.data += data * alpha
-
-        boolean = object()
-        float32 = np.float32
-        fake_torch = Data(
-            bool=boolean, float32=float32,
-            arange=lambda count, **kw: Keys(np.arange(count, dtype=kw["dtype"])),
-            argsort=lambda keys: np.argsort(keys.data, kind="quicksort"),
-        )
-        builder = Data(_stable_argsort_for_npu=lambda mask: "original")
-        with patch.dict(modules, {
-            "torch": fake_torch,
-            "vllm_ascend.ops": Data(gdn_attn_builder=builder),
-        }):
-            _patch_gdn_mask_argsort()
-        data = np.array([True, False, True, False, False, True])
-        mask = Data(
-            device=Data(type="npu"), dtype=boolean, ndim=1, numel=lambda: data.size,
-            to=lambda dtype: data.astype(dtype),
-        )
-        self.assertEqual(builder._stable_argsort_for_npu(mask).tolist(), [1, 3, 4, 0, 2, 5])
-        mask.dtype = np.int64
-        self.assertEqual(builder._stable_argsort_for_npu(mask), "original")
 
     def test_mtp_restore_resets_acceptance_only_for_restored_row(self):
         position = 512

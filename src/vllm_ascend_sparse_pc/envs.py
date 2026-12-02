@@ -33,10 +33,6 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED": lambda: bool(
         int(os.getenv("VLLM_ASCEND_SPARSE_PREFIX_CACHE_ENABLED", "0"))
     ),
-    # Enable the GDN Boolean-mask sorting fix in either benchmark arm.
-    "VLLM_ASCEND_SPARSE_PREFIX_CACHE_GDN_FLOAT_ARGSORT": lambda: bool(
-        int(os.getenv("VLLM_ASCEND_SPARSE_PREFIX_CACHE_GDN_FLOAT_ARGSORT", "0"))
-    ),
     # Runtime placement uses native prefill boundaries for new prefixes.
     # "fixed_interval" (default) uses the deepest worthwhile aligned overlap.
     # "hist_exp_decay" is the DP-optimal strategy with a cross-process-shared
