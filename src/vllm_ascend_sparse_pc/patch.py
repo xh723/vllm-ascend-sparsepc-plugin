@@ -29,7 +29,8 @@ from vllm_ascend_sparse_pc.runtime import (
     SparseCacheWorker,
 )
 
-logger = logging.getLogger(__name__)
+# vLLM configures the "vllm" logger and its descendants in the server.
+logger = logging.getLogger(f"vllm.{__name__}")
 _APPLIED: set[str] = set()
 
 
@@ -97,6 +98,11 @@ def _patch_scheduler() -> None:
         original_init(self, *args, **kwargs)
         coordinator = self.kv_cache_manager.coordinator
         if not isinstance(coordinator, AscendHybridKVCacheCoordinator):
+            logger.info(
+                "Sparse prefix cache is inactive (coordinator=%s, "
+                "requires AscendHybridKVCacheCoordinator).",
+                type(coordinator).__name__,
+            )
             return
         attention = []
         mamba = []
@@ -108,6 +114,7 @@ def _patch_scheduler() -> None:
                 mamba.append((spec, group_ids))
         config = self.vllm_config
         parallel = config.parallel_config
+        v2_runner = getattr(self, "use_v2_model_runner", False)
         if not (
             coordinator.enable_caching
             and attention
@@ -117,13 +124,29 @@ def _patch_scheduler() -> None:
             and mamba[0][0].mamba_type == MambaAttentionBackendEnum.GDN_ATTN
             and config.kv_transfer_config is None
             and getattr(config, "ec_transfer_config", None) is None
-            and not getattr(self, "use_v2_model_runner", False)
+            and not v2_runner
             and parallel.pipeline_parallel_size == 1
             and coordinator.pcp_world_size == coordinator.dcp_world_size == 1
             and parallel.distributed_executor_backend in ("uni", "mp", None)
             and getattr(parallel, "nnodes_within_dp", 1) == 1
         ):
-            logger.info("Sparse prefix cache is inactive for this engine configuration.")
+            logger.info(
+                "Sparse prefix cache is inactive for this engine configuration "
+                "(prefix_caching=%s, cache_specs=%s, mamba_modes=%s, v2_runner=%s, "
+                "executor=%s, pp=%d, pcp=%d, dcp=%d, nodes=%d, "
+                "kv_transfer=%s, encoder_transfer=%s).",
+                coordinator.enable_caching,
+                [type(spec).__name__ for spec, _, _ in coordinator.attention_groups],
+                [(spec.mamba_cache_mode, str(spec.mamba_type)) for spec, _ in mamba],
+                v2_runner,
+                parallel.distributed_executor_backend,
+                parallel.pipeline_parallel_size,
+                coordinator.pcp_world_size,
+                coordinator.dcp_world_size,
+                getattr(parallel, "nnodes_within_dp", 1),
+                config.kv_transfer_config is not None,
+                getattr(config, "ec_transfer_config", None) is not None,
+            )
             return
 
         speculative_tokens = _supported_speculative_tokens(
@@ -131,17 +154,27 @@ def _patch_scheduler() -> None:
         )
         if speculative_tokens is None:
             logger.info(
-                "Sparse prefix cache is inactive for this speculative cache configuration."
+                "Sparse prefix cache is inactive for this speculative cache configuration "
+                "(method=%s, draft_tokens=%s, gdn_state_slots=%d).",
+                getattr(config.speculative_config, "method", None),
+                getattr(config.speculative_config, "num_speculative_tokens", None),
+                mamba[0][0].num_speculative_blocks,
             )
             return
         # A zero budget leaves the engine on its native prefix cache.
         if envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_BUDGET_GB <= 0:
+            logger.info("Sparse prefix cache is inactive (nonpositive CPU checkpoint budget).")
             return
         runtime = SparseCacheScheduler(
             coordinator, parallel.tensor_parallel_size, attention,
             speculative_tokens=speculative_tokens,
         )
         install_sparse_cache(self, runtime, mamba[0][1])
+        logger.info(
+            "Sparse prefix cache enabled (alignment=%d tokens, interval=%d tokens, "
+            "CPU budget=%d bytes per worker, speculative_tokens=%d).",
+            runtime.alignment, runtime.interval, runtime.budget, runtime.speculative_tokens,
+        )
 
     Scheduler.__init__ = init
 

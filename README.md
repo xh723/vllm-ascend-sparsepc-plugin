@@ -79,8 +79,11 @@ python -c "import importlib.metadata as m; print([e.value for e in m.entry_point
 At runtime, the engine log shows the actual token alignment, checkpoint
 interval, per-worker CPU budget, and speculative token count. For a Qwen MTP
 configuration with three draft tokens, look for `Sparse prefix cache enabled`
-with `speculative_tokens=3`. With `STRATEGY=hist_exp_decay`, the engine logs
-each new placement after warmup and at the configured replan cadence.
+with `speculative_tokens=3`. If the engine uses native prefix caching while
+the plugin is enabled, look for `Sparse prefix cache is inactive` and its
+reason. These messages use vLLM's logger and are visible at
+`VLLM_LOGGING_LEVEL=INFO`. With `STRATEGY=hist_exp_decay`, the engine logs each
+new placement after warmup and at the configured replan cadence.
 
 ## Configuration
 

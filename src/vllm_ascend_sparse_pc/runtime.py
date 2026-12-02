@@ -18,7 +18,7 @@ from vllm_ascend_sparse_pc.runner import capture_checkpoint_state, restore_check
 from vllm_ascend_sparse_pc.store import SparsePrefixCache
 from vllm_ascend_sparse_pc.strategies import HistogramTracker
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f"vllm.{__name__}")
 CheckpointKey = tuple[int, bytes]
 CheckpointLocation = tuple[CheckpointKey, int]
 
@@ -86,11 +86,6 @@ class SparseCacheScheduler:
         self.directory = CheckpointDirectory(
             self.manager.dict(), self.manager.dict(), self.manager.Value("i", 0),
             self.manager.RLock(),
-        )
-        logger.info(
-            "Sparse prefix cache enabled (alignment=%d tokens, interval=%d tokens, "
-            "CPU budget=%d bytes per worker, speculative_tokens=%d).",
-            self.alignment, self.interval, self.budget, self.speculative_tokens,
         )
 
     def key(self, block_hashes, position: int) -> CheckpointKey:
