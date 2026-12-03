@@ -22,7 +22,7 @@ placement is trying to shrink.
 """
 
 from collections import OrderedDict
-from collections.abc import Collection, Hashable
+from collections.abc import Collection, Hashable, Iterable
 from itertools import chain
 
 from vllm_ascend_sparse_pc.checkpoint import (
@@ -105,17 +105,42 @@ class SparsePrefixCache:
     ) -> bool:
         return self._evictions(key, size, protected, shared) is not None
 
+    def evict_keys(self, keys: Iterable[Hashable]) -> list[PrefixCheckpointStore]:
+        """Evict a predetermined list of keys and return their removed stores."""
+        removed: list[PrefixCheckpointStore] = []
+        for candidate in keys:
+            entry = self.entries.pop(candidate, None)
+            if entry is None:
+                continue
+            store, size = entry
+            self.gdn_used -= size
+            self.reused_bytes -= self.reused.pop(candidate, 0)
+            removed.append(store)
+        return removed
+
+    def pop_room(
+        self, key: Hashable, size: int, protected: Collection[Hashable], *, shared: bool,
+    ) -> list[tuple[Hashable, PrefixCheckpointStore]] | None:
+        """Evict entries to fit an incoming allocation and return removed stores."""
+        evicted = self._evictions(key, size, protected, shared)
+        if evicted is None:
+            return None
+        removed: list[tuple[Hashable, PrefixCheckpointStore]] = []
+        for candidate in evicted:
+            store, entry_size = self.entries.pop(candidate)
+            self.gdn_used -= entry_size
+            self.reused_bytes -= self.reused.pop(candidate, 0)
+            removed.append((candidate, store))
+        return removed
+
     def make_room(
         self, key: Hashable, size: int, protected: Collection[Hashable], *, shared: bool,
     ) -> list[Hashable] | None:
         """Evict entries to fit an incoming allocation, or leave the cache intact."""
-        evicted = self._evictions(key, size, protected, shared)
-        if evicted is None:
+        removed = self.pop_room(key, size, protected, shared=shared)
+        if removed is None:
             return None
-        for candidate in evicted:
-            self.gdn_used -= self.entries.pop(candidate)[1]
-            self.reused_bytes -= self.reused.pop(candidate, 0)
-        return evicted
+        return [candidate for candidate, _ in removed]
 
     def put(
         self,

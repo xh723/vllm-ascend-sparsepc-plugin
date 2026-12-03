@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 import logging
-from collections import Counter
-from collections.abc import Mapping
+from collections import Counter, deque
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from math import lcm
 from multiprocessing import get_context
@@ -21,6 +21,8 @@ from vllm_ascend_sparse_pc.strategies import HistogramTracker
 logger = logging.getLogger(f"vllm.{__name__}")
 CheckpointKey = tuple[int, bytes]
 CheckpointLocation = tuple[CheckpointKey, int]
+_MAX_INFLIGHT_CAPTURE_BATCHES = 4
+_MAX_FREE_PINNED_BUFFERS = 4
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,7 @@ class CheckpointDirectory:
     generation: Any
     lock: Any
     native_ready: Any
+    evictions: Any = None
 
     def __deepcopy__(self, memo):
         # Ascend copies SchedulerOutput on the MTP startup path. Its copy
@@ -57,6 +60,16 @@ class CheckpointPlan:
     shared_captures: set[CheckpointKey] = field(default_factory=set)
     native_captures: dict[str, NativeCapture] = field(default_factory=dict)
     native_restores: dict[str, int] = field(default_factory=dict)
+    step_id: int = 0
+
+
+@dataclass
+class _InflightCapture:
+    step_id: int
+    directory: CheckpointDirectory
+    items: list[tuple[CheckpointKey, RecurrentCheckpoint, bool]]
+    total_bytes: int
+    event: Any
 
 
 class SparseCacheScheduler:
@@ -86,6 +99,8 @@ class SparseCacheScheduler:
         self.lookup_pins: Counter[CheckpointKey] | None = None
         self.lookup_snapshot: dict[CheckpointKey, int] | None = None
         self.pending_captures: set[CheckpointKey] = set()
+        self.pending_native_captures: set[CheckpointKey] = set()
+        self.plan_seq = 0
         self.generation = 0
         self.tracker = None
         strategy = envs.VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY
@@ -109,7 +124,7 @@ class SparseCacheScheduler:
         self.manager = get_context("spawn").Manager()
         self.directory = CheckpointDirectory(
             self.manager.dict(), self.manager.dict(), self.manager.Value("i", 0),
-            self.manager.RLock(), self.manager.dict(),
+            self.manager.RLock(), self.manager.dict(), self.manager.dict(),
         )
 
     def key(self, block_hashes, position: int) -> CheckpointKey:
@@ -218,8 +233,38 @@ class SparseCacheScheduler:
             self.directory.generation.value = self.generation
             self.directory.workers.clear()
             self.directory.native_ready.clear()
+            if self.directory.evictions is not None:
+                self.directory.evictions.clear()
         self.lookup_snapshot = None
         self.pending_captures.clear()
+        self.pending_native_captures.clear()
+
+    def _best_dp_target(self, request, hit: int) -> int:
+        tracker = self.tracker
+        if tracker is None or tracker._dp_result is None:
+            return 0
+        positions = getattr(request, "_sparse_pc_positions", ())
+        if not positions:
+            return 0
+        counts = tracker.counts
+        bin_size = tracker.bin_size
+        n_bins = len(counts)
+        best_pos = 0
+        best_mass = 0.0
+        for idx, pos in enumerate(positions):
+            if pos < hit + self.interval or pos > request.num_prompt_tokens:
+                continue
+            start_bin = min(pos // bin_size, n_bins - 1)
+            end_bin = (
+                min(positions[idx + 1] // bin_size, n_bins)
+                if idx + 1 < len(positions)
+                else n_bins
+            )
+            mass = float(counts[start_bin:end_bin].sum())
+            if mass > best_mass or (mass == best_mass and mass > 0.0 and pos > best_pos):
+                best_mass = mass
+                best_pos = pos
+        return best_pos
 
     def set_request_overlap(self, request, hit: int) -> None:
         # Request owns the hint across chunks. A new lookup also resets it on
@@ -232,19 +277,34 @@ class SparseCacheScheduler:
             request._sparse_pc_positions = tuple(sorted({
                 pos // self.alignment * self.alignment for pos in positions if pos >= self.alignment
             }))
+        else:
+            request._sparse_pc_positions = ()
         target = min(self.lookup_overlap, request.num_prompt_tokens)
         target = target // self.alignment * self.alignment
         request._sparse_pc_target = target if target - hit >= self.interval else 0
+        request._sparse_pc_dp_target = (
+            0 if request._sparse_pc_target else self._best_dp_target(request, hit)
+        )
 
-    def checkpoint_exists(self, request, position: int) -> bool:
+    def cpu_checkpoint_exists(self, request, position: int) -> bool:
         key = self.key(request.block_hashes, position)
         if key in self.pending_captures:
-            return True
-        if self.get_native_blocks(request.block_hashes, position):
             return True
         if self.lookup_snapshot is None:
             self.lookup_snapshot = self.directory.workers.copy()
         return self.lookup_snapshot.get(key) == self.all_workers
+
+    def native_checkpoint_exists(self, request, position: int) -> bool:
+        key = self.key(request.block_hashes, position)
+        if key in self.pending_native_captures:
+            return True
+        return bool(self.get_native_blocks(request.block_hashes, position))
+
+    def checkpoint_exists(self, request, position: int) -> bool:
+        return (
+            self.native_checkpoint_exists(request, position)
+            or self.cpu_checkpoint_exists(request, position)
+        )
 
     def can_split_at(self, request, start: int, target: int) -> bool:
         if request.has_encoder_inputs:
@@ -258,14 +318,26 @@ class SparseCacheScheduler:
     def limit_prefill(self, request, start: int, tokens: int) -> int:
         request._sparse_pc_split_end = 0
         target = getattr(request, "_sparse_pc_target", 0)
-        if not start < target < start + tokens or not self.can_split_at(request, start, target):
-            return tokens
-        if self.checkpoint_exists(request, target):
-            return tokens
-        # The native chunk stands unless we can materialize a prefix we have
-        # already seen. At most one extra cut is needed for each admission.
-        request._sparse_pc_split_end = target
-        return target - start
+        if (
+            start < target < start + tokens
+            and self.can_split_at(request, start, target)
+            and not self.checkpoint_exists(request, target)
+        ):
+            # Materialize a prefix we have already seen. At most one extra cut
+            # is needed for each admission.
+            request._sparse_pc_split_end = target
+            return target - start
+        dp_target = getattr(request, "_sparse_pc_dp_target", 0)
+        if (
+            start < dp_target < start + tokens
+            and self.can_split_at(request, start, dp_target)
+            and not self.cpu_checkpoint_exists(request, dp_target)
+        ):
+            # After DP warmup solves an empirical overlap mode, place one
+            # proactive split so the next request reuses it immediately.
+            request._sparse_pc_split_end = dp_target
+            return dp_target - start
+        return tokens
 
     def make_plan(self, output, requests) -> CheckpointPlan | None:
         captures: dict[str, CheckpointLocation] = {}
@@ -307,14 +379,32 @@ class SparseCacheScheduler:
                 else:
                     self.resumed_restore_tokens += start
             target = getattr(request, "_sparse_pc_target", 0)
+            dp_target = getattr(request, "_sparse_pc_dp_target", 0)
             last_checkpoint = getattr(request, "_sparse_pc_last_checkpoint", 0)
             if end == getattr(request, "_sparse_pc_split_end", 0):
                 self.prefill_splits += 1
             if target and end >= target:
                 request._sparse_pc_target = 0
-            at_target = end == target
+            if dp_target and end >= dp_target:
+                request._sparse_pc_dp_target = 0
+            at_target = bool(target and end == target)
+            at_dp_target = bool(dp_target and end == dp_target)
+            dp_solved = self.tracker is not None and self.tracker._dp_result is not None
+            dp_boundary = (
+                dp_solved
+                and end > last_checkpoint
+                and end in getattr(request, "_sparse_pc_positions", ())
+            )
             cold_capture = not overlap and not last_checkpoint and end >= self.interval
-            dp_boundary = end > last_checkpoint and end in getattr(request, "_sparse_pc_positions", ())
+            native_boundary = bool(self.native_managers) and (
+                end - last_checkpoint >= self.interval or at_target or at_dp_target or dp_boundary
+            )
+            want_cpu = (
+                at_target
+                or at_dp_target
+                or dp_boundary
+                or (not self.native_managers and cold_capture)
+            )
             if (
                 tokens > 0
                 and end <= request.num_prompt_tokens
@@ -323,24 +413,23 @@ class SparseCacheScheduler:
                 # metadata in a mixed batch and write state into draft slots.
                 and (not self.speculative_tokens or tokens > self.speculative_tokens + 1)
                 and end % self.alignment == 0
-                and (at_target or cold_capture or dp_boundary)
+                and (native_boundary or want_cpu)
             ):
                 request._sparse_pc_last_checkpoint = end
-                if not self.checkpoint_exists(request, end):
-                    key = self.key(request.block_hashes, end)
-                    if self.native_managers and not at_target:
-                        blocks = self.native_slots(req_id, end)
-                        if blocks is None:
-                            continue
+                key = self.key(request.block_hashes, end)
+                if native_boundary and not self.native_checkpoint_exists(request, end):
+                    blocks = self.native_slots(req_id, end)
+                    if blocks is not None:
                         self.planned_native_checkpoints += 1
                         native_captures[req_id] = NativeCapture(
                             key, end, tuple(block.block_id for block in blocks),
                             request.num_preemptions, self.planned_native_checkpoints,
                         )
-                    else:
-                        captures[req_id] = key, end
-                        if at_target:
-                            shared_captures.add(key)
+                        self.pending_native_captures.add(key)
+                if want_cpu and not self.cpu_checkpoint_exists(request, end):
+                    captures[req_id] = key, end
+                    if at_target:
+                        shared_captures.add(key)
                     self.pending_captures.add(key)
         self.planned_captures += len(captures)
         if self.lookups - self.logged_lookups >= 100:
@@ -366,9 +455,14 @@ class SparseCacheScheduler:
                 self.directory.native_ready.update({
                     capture.ticket: 0 for capture in native_captures.values()
                 })
+            step_id = 0
+            if captures:
+                self.plan_seq += 1
+                step_id = self.plan_seq
             return CheckpointPlan(
                 captures, restores, self.directory, self.budget, shared_captures,
                 native_captures=native_captures, native_restores=native_restores,
+                step_id=step_id,
             )
         return None
 
@@ -412,7 +506,13 @@ class SparseCacheScheduler:
 
     def finish_captures(self, plan: CheckpointPlan) -> None:
         self.pending_captures.difference_update(key for key, _ in plan.captures.values())
-        self.pending_captures.difference_update(capture.key for capture in plan.native_captures.values())
+        self.pending_native_captures.difference_update(
+            capture.key for capture in plan.native_captures.values()
+        )
+        if plan.captures and plan.step_id and self.directory.evictions is not None:
+            with self.directory.lock:
+                for key, _ in plan.captures.values():
+                    self.directory.evictions.pop((plan.step_id, key), None)
 
     def replan(self) -> None:
         tracker = self.tracker
@@ -445,10 +545,13 @@ class SparseCacheWorker:
         self.capture_attempts = self.captured_bytes = self.capture_evictions = 0
         self.logged_capture_attempts = 0
         self.copy_submit_seconds = self.copy_wait_seconds = 0.0
-        self.capture_batch: list[tuple[CheckpointKey, RecurrentCheckpoint, bool]] = []
-        self.capture_batch_bytes = 0
-        self.capture_directory: CheckpointDirectory | None = None
-        self.capture_event = None
+        self.inflight_captures: deque[_InflightCapture] = deque()
+        self.inflight_bytes = 0
+        self.inflight_keys: set[CheckpointKey] = set()
+        self.copy_stream = None
+        self.free_buffers: list[RecurrentCheckpoint] = []
+        self.max_inflight_batches = _MAX_INFLIGHT_CAPTURE_BATCHES
+        self.max_free_buffers = _MAX_FREE_PINNED_BUFFERS
         context = runner.compilation_config.static_forward_context
         layer_index = 0
         for group_id, group in enumerate(runner.kv_cache_config.kv_cache_groups):
@@ -461,10 +564,69 @@ class SparseCacheWorker:
                         self.checkpoint_bytes += state[0].numel() * state.element_size()
         if not self.groups:
             raise RuntimeError("Sparse prefix cache worker has no GDN cache groups")
+        if self.checkpoint_bytes > 0 and budget > 0:
+            self.max_free_buffers = min(
+                _MAX_FREE_PINNED_BUFFERS, max(1, budget // self.checkpoint_bytes)
+            )
         logger.info(
             "Sparse prefix cache worker enabled (CPU budget=%d bytes, "
             "bytes per checkpoint=%d, pinned copies=%s).",
             budget, self.checkpoint_bytes, self.pinned_copies,
+        )
+
+    @property
+    def capture_directory(self) -> CheckpointDirectory | None:
+        return self.inflight_captures[0].directory if self.inflight_captures else None
+
+    @property
+    def capture_batch_bytes(self) -> int:
+        return self.inflight_bytes
+
+    def _is_recyclable_checkpoint(self, checkpoint: RecurrentCheckpoint) -> bool:
+        tensors = tuple(checkpoint.recurrent_states.values()) + tuple(checkpoint.conv_states.values())
+        if not tensors:
+            return False
+        return all(
+            callable(getattr(tensor, "is_pinned", None)) and tensor.is_pinned()
+            for tensor in tensors
+        )
+
+    def _recycle_stores(self, stores: Iterable[PrefixCheckpointStore]) -> None:
+        if not self.pinned_copies:
+            return
+        for store in stores:
+            for checkpoint in store.checkpoints.values():
+                if len(self.free_buffers) >= self.max_free_buffers:
+                    return
+                if self._is_recyclable_checkpoint(checkpoint):
+                    self.free_buffers.append(checkpoint)
+
+    def _acquire_buffer(self) -> RecurrentCheckpoint | None:
+        if self.pinned_copies and self.free_buffers:
+            return self.free_buffers.pop()
+        return None
+
+    def _clear_worker_keys(
+        self, directory: CheckpointDirectory, keys: Iterable[CheckpointKey],
+    ) -> None:
+        for old_key in keys:
+            workers = directory.workers.get(old_key, 0) & ~self.rank_mask
+            if workers:
+                directory.workers[old_key] = workers
+            else:
+                directory.workers.pop(old_key, None)
+
+    def _maybe_log_worker_stats(self) -> None:
+        if self.capture_attempts - self.logged_capture_attempts < 32:
+            return
+        self.logged_capture_attempts = self.capture_attempts
+        logger.info(
+            "Sparse prefix cache worker rank_mask=%d after %d capture plans: "
+            "copied CPU bytes=%d, copy submit seconds=%.3f, copy wait seconds=%.3f, "
+            "evictions=%d, retained bytes=%d, shared bytes=%d, bytes per checkpoint=%d.",
+            self.rank_mask, self.capture_attempts, self.captured_bytes,
+            self.copy_submit_seconds, self.copy_wait_seconds, self.capture_evictions,
+            self.cache.gdn_used, self.cache.reused_bytes, self.checkpoint_bytes,
         )
 
     def state_blocks(self, req_id: str, position: int):
@@ -536,98 +698,246 @@ class SparseCacheWorker:
                     if ready is not None:
                         directory.native_ready[ticket] = ready | self.rank_mask
 
+    def wait_inflight_on_current_stream(self) -> None:
+        """Order next-step compute after any still-running D2H copy on NPU."""
+        if not self.pinned_copies or self.copy_stream is None or not self.inflight_captures:
+            return
+        import torch
+
+        compute_stream = torch.npu.current_stream(self.runner.device)
+        wait_event = getattr(compute_stream, "wait_event", None)
+        if wait_event is None:
+            return
+        for entry in self.inflight_captures:
+            if entry.event is not None:
+                wait_event(entry.event)
+
+    def _finish_one(self, *, blocking: bool) -> bool:
+        entry = self.inflight_captures[0]
+        if entry.event is not None:
+            query = getattr(entry.event, "query", None)
+            if not blocking and query is not None:
+                if not query():
+                    return False
+            else:
+                started = perf_counter()
+                entry.event.synchronize()
+                self.copy_wait_seconds += perf_counter() - started
+        self.inflight_captures.popleft()
+        self.inflight_bytes -= entry.total_bytes
+        for key, _, _ in entry.items:
+            self.inflight_keys.discard(key)
+        directory = entry.directory
+        if entry.items:
+            with directory.lock:
+                generation = directory.generation.value
+                protected = directory.pins.copy()
+                for key, checkpoint, shared in entry.items:
+                    if key[0] != generation:
+                        if (
+                            self.pinned_copies
+                            and len(self.free_buffers) < self.max_free_buffers
+                            and self._is_recyclable_checkpoint(checkpoint)
+                        ):
+                            self.free_buffers.append(checkpoint)
+                        continue
+                    extra_evicted = self.cache.put(
+                        key,
+                        PrefixCheckpointStore({checkpoint.position: checkpoint}),
+                        protected=protected,
+                        shared=shared,
+                    )
+                    if extra_evicted:
+                        self._clear_worker_keys(directory, extra_evicted)
+                        self.capture_evictions += len(extra_evicted)
+                    if self.cache.get(key) is not None:
+                        directory.workers[key] = directory.workers.get(key, 0) | self.rank_mask
+                    elif (
+                        self.pinned_copies
+                        and len(self.free_buffers) < self.max_free_buffers
+                        and self._is_recyclable_checkpoint(checkpoint)
+                    ):
+                        self.free_buffers.append(checkpoint)
+        self._maybe_log_worker_stats()
+        return True
+
+    def poll_captures(self, *, blocking: bool = False) -> int:
+        finished = 0
+        while self.inflight_captures:
+            if not self._finish_one(blocking=blocking):
+                break
+            finished += 1
+        return finished
+
+    def finish_captures(self, *, blocking: bool = True) -> None:
+        self.poll_captures(blocking=blocking)
+        self._maybe_log_worker_stats()
+
+    def _evict_for_capture(
+        self,
+        step_id: int,
+        key: CheckpointKey,
+        required_bytes: int,
+        directory: CheckpointDirectory,
+        *,
+        shared: bool,
+    ) -> bool:
+        evictions = directory.evictions
+        evict_slot = (step_id, key) if step_id and evictions is not None else None
+        while True:
+            with directory.lock:
+                if evict_slot is not None and evict_slot in evictions:
+                    decision = evictions[evict_slot]
+                    if decision is None:
+                        return False
+                    missing_inflight = [k for k in decision if k in self.inflight_keys]
+                    if not missing_inflight:
+                        removed_stores = self.cache.evict_keys(decision)
+                        self._recycle_stores(removed_stores)
+                        self._clear_worker_keys(directory, decision)
+                        self.capture_evictions += len(decision)
+                        return True
+                else:
+                    removed = self.cache.pop_room(
+                        key, required_bytes, directory.pins.copy(), shared=shared,
+                    )
+                    if evict_slot is not None:
+                        evictions[evict_slot] = (
+                            None if removed is None else tuple(k for k, _ in removed)
+                        )
+                    if removed is None:
+                        return False
+                    evicted_keys = [k for k, _ in removed]
+                    self._recycle_stores(store for _, store in removed)
+                    self._clear_worker_keys(directory, evicted_keys)
+                    self.capture_evictions += len(evicted_keys)
+                    return True
+            # Another rank decided to evict a key whose earlier capture has not
+            # yet finished draining on this rank. Drain without holding the lock.
+            if not self.inflight_captures:
+                return False
+            self._finish_one(blocking=True)
+
     def capture(
         self, plan: CheckpointPlan, scheduled_tokens: Mapping[str, int], *, defer: bool = False,
     ) -> None:
-        for req_id, (key, position) in plan.captures.items():
-            self._capture_one(req_id, key, position, scheduled_tokens[req_id], plan)
-            self.capture_attempts += 1
-        self.capture_directory = plan.directory
-        if self.capture_batch and self.pinned_copies:
+        self.poll_captures(blocking=False)
+        while len(self.inflight_captures) >= self.max_inflight_batches:
+            self._finish_one(blocking=True)
+
+        batch: list[tuple[CheckpointKey, RecurrentCheckpoint, bool]] = []
+        batch_bytes = 0
+        capture_event = None
+        if self.pinned_copies:
             import torch
 
-            # All source blocks were written on this stream. Record one event
-            # after the D2H copies, before native sampling queues more work.
-            self.capture_event = torch.npu.Event()
-            self.capture_event.record(torch.npu.current_stream(self.runner.device))
-            if defer:
-                return
-        self.finish_captures()
-
-    def finish_captures(self) -> None:
-        directory = self.capture_directory
-        if directory is None:
-            return
-        if self.capture_event is not None:
-            started = perf_counter()
-            self.capture_event.synchronize()
-            self.copy_wait_seconds += perf_counter() - started
-        if self.capture_batch:
-            with directory.lock:
-                generation = directory.generation.value
-                for key, checkpoint, shared in self.capture_batch:
-                    if key[0] != generation:
-                        continue
-                    self.cache.put(
-                        key, PrefixCheckpointStore({checkpoint.position: checkpoint}), shared=shared,
+            compute_stream = torch.npu.current_stream(self.runner.device)
+            if (
+                self.copy_stream is None
+                and hasattr(torch.npu, "Stream")
+                and hasattr(torch.npu, "stream")
+            ):
+                self.copy_stream = torch.npu.Stream(device=self.runner.device)
+            if self.copy_stream is not None:
+                forward_event = torch.npu.Event()
+                forward_event.record(compute_stream)
+                self.copy_stream.wait_event(forward_event)
+                with torch.npu.stream(self.copy_stream):
+                    for req_id, (key, position) in plan.captures.items():
+                        item = self._capture_one(
+                            req_id, key, position, scheduled_tokens[req_id], plan, batch_bytes,
+                        )
+                        self.capture_attempts += 1
+                        if item is not None:
+                            batch.append(item)
+                            batch_bytes += item[1].num_bytes()
+                    if batch:
+                        capture_event = torch.npu.Event()
+                        capture_event.record(self.copy_stream)
+            else:
+                for req_id, (key, position) in plan.captures.items():
+                    item = self._capture_one(
+                        req_id, key, position, scheduled_tokens[req_id], plan, batch_bytes,
                     )
-                    if self.cache.get(key) is not None:
-                        directory.workers[key] = directory.workers.get(key, 0) | self.rank_mask
-            self.capture_batch.clear()
-            self.capture_batch_bytes = 0
-        self.capture_directory = self.capture_event = None
-        if self.capture_attempts - self.logged_capture_attempts < 32:
-            return
-        self.logged_capture_attempts = self.capture_attempts
-        logger.info(
-            "Sparse prefix cache worker rank_mask=%d after %d capture plans: "
-            "copied CPU bytes=%d, copy submit seconds=%.3f, copy wait seconds=%.3f, "
-            "evictions=%d, retained bytes=%d, shared bytes=%d, bytes per checkpoint=%d.",
-            self.rank_mask, self.capture_attempts, self.captured_bytes,
-            self.copy_submit_seconds, self.copy_wait_seconds, self.capture_evictions,
-            self.cache.gdn_used, self.cache.reused_bytes, self.checkpoint_bytes,
-        )
+                    self.capture_attempts += 1
+                    if item is not None:
+                        batch.append(item)
+                        batch_bytes += item[1].num_bytes()
+                if batch:
+                    capture_event = torch.npu.Event()
+                    capture_event.record(compute_stream)
+        else:
+            for req_id, (key, position) in plan.captures.items():
+                item = self._capture_one(
+                    req_id, key, position, scheduled_tokens[req_id], plan, batch_bytes,
+                )
+                self.capture_attempts += 1
+                if item is not None:
+                    batch.append(item)
+                    batch_bytes += item[1].num_bytes()
+
+        if batch:
+            self.inflight_captures.append(
+                _InflightCapture(plan.step_id, plan.directory, batch, batch_bytes, capture_event)
+            )
+            self.inflight_bytes += batch_bytes
+            for key, _, _ in batch:
+                self.inflight_keys.add(key)
+        if not defer:
+            self.finish_captures(blocking=True)
+        elif not batch:
+            self._maybe_log_worker_stats()
 
     def _capture_one(
-        self, req_id: str, key: CheckpointKey, position: int, tokens: int, plan: CheckpointPlan,
-    ) -> None:
+        self,
+        req_id: str,
+        key: CheckpointKey,
+        position: int,
+        tokens: int,
+        plan: CheckpointPlan,
+        batch_bytes: int,
+    ) -> tuple[CheckpointKey, RecurrentCheckpoint, bool] | None:
         directory = plan.directory
         shared = key in plan.shared_captures
         if self.cache.get(key) is not None:
             if shared:
                 self.cache.mark_reused(key)
-            return
+            return None
+        if key in self.inflight_keys:
+            return None
         if self.runner.requests[req_id].num_computed_tokens + tokens != position:
             # Async scheduling may correct optimistic lengths after forward.
-            return
-        required_bytes = self.capture_batch_bytes + self.checkpoint_bytes
+            return None
+        while (
+            self.inflight_captures
+            and self.inflight_bytes + batch_bytes + self.checkpoint_bytes > self.cache.gdn_budget
+        ):
+            self._finish_one(blocking=True)
+        required_bytes = self.inflight_bytes + batch_bytes + self.checkpoint_bytes
         if self.cache.gdn_used + required_bytes > self.cache.gdn_budget:
-            with directory.lock:
-                evicted = self.cache.make_room(
-                    key, required_bytes, directory.pins.copy(), shared=shared,
-                )
-                if evicted is None:
-                    return
-                for old_key in evicted:
-                    workers = directory.workers.get(old_key, 0) & ~self.rank_mask
-                    if workers:
-                        directory.workers[old_key] = workers
-                    else:
-                        directory.workers.pop(old_key, None)
-                self.capture_evictions += len(evicted)
+            if not self._evict_for_capture(
+                plan.step_id, key, required_bytes, directory, shared=shared,
+            ):
+                return None
+        reuse = self._acquire_buffer()
         started = perf_counter()
         recurrent, conv = {}, {}
         for caches, block_ids, index in self.state_blocks(req_id, position):
             if index != self.runner.mamba_state_idx.get(req_id):
                 raise RuntimeError(f"GDN running state does not end at token {position}")
-            recurrent_part, conv_part = capture_checkpoint_state(
-                caches, block_ids, index, self.copy_funcs, device="cpu", pinned=self.pinned_copies,
-            )
+            if reuse is not None:
+                recurrent_part, conv_part = capture_checkpoint_state(
+                    caches, block_ids, index, self.copy_funcs,
+                    device="cpu", pinned=self.pinned_copies, reuse=reuse,
+                )
+            else:
+                recurrent_part, conv_part = capture_checkpoint_state(
+                    caches, block_ids, index, self.copy_funcs,
+                    device="cpu", pinned=self.pinned_copies,
+                )
             recurrent.update(recurrent_part)
             conv.update(conv_part)
         self.copy_submit_seconds += perf_counter() - started
         checkpoint = RecurrentCheckpoint(position, recurrent, conv)
-        copied_bytes = checkpoint.num_bytes()
-        self.captured_bytes += copied_bytes
-        self.capture_batch_bytes += copied_bytes
-        self.capture_batch.append((key, checkpoint, shared))
+        self.captured_bytes += checkpoint.num_bytes()
+        return key, checkpoint, shared

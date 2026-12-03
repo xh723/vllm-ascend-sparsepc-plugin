@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU regressions for the scheduler and checkpoint lifecycle."""
 
-from collections import Counter
+from collections import Counter, deque
 from copy import deepcopy
 from multiprocessing import get_context
 from os import environ
@@ -50,9 +50,13 @@ def fake_capture_worker(budget, rank, checkpoint_bytes):
     worker.capture_attempts = worker.captured_bytes = worker.capture_evictions = 0
     worker.logged_capture_attempts = 0
     worker.copy_submit_seconds = worker.copy_wait_seconds = 0.0
-    worker.capture_batch = []
-    worker.capture_batch_bytes = 0
-    worker.capture_directory = worker.capture_event = None
+    worker.inflight_captures = deque()
+    worker.inflight_bytes = 0
+    worker.inflight_keys = set()
+    worker.copy_stream = None
+    worker.free_buffers = []
+    worker.max_inflight_batches = 4
+    worker.max_free_buffers = 4
     worker.copy_funcs = None
     worker.pinned_copies = False
     return worker
@@ -284,21 +288,28 @@ class TestRuntime(TestCase):
         self.assertEqual(runtime.find_longest_cache_hit(hashes, 1536)[1], 512)
         runtime.release(runtime.lookup_pins)
 
-    def test_dp_uses_observed_overlap_without_cutting_cold_prefill(self):
+    def test_dp_proactively_cuts_after_solve_and_keeps_warmup_uncut(self):
         with patch.dict(environ, {
             "VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY": "hist_exp_decay",
             "VLLM_ASCEND_SPARSE_PREFIX_CACHE_NUM_CHECKPOINTS": "1",
             "VLLM_ASCEND_SPARSE_PREFIX_CACHE_LAPLACE_ALPHA": "0",
         }):
             runtime = self.make_scheduler(speculative_tokens=3)
-        runtime.tracker.observe(1536)
-        runtime.tracker.solve()
         request = Data(
             num_prompt_tokens=1800, block_hashes=[b"a", b"b", b"c"], has_encoder_inputs=False,
         )
+        # During warmup (before first DP solve), cold prefills are not split.
+        runtime.set_request_overlap(request, 0)
+        self.assertEqual(runtime.limit_prefill(request, 0, 1800), 1800)
+
+        runtime.tracker.observe(1536)
+        runtime.tracker.solve()
         runtime.set_request_overlap(request, 0)
         self.assertEqual(request._sparse_pc_positions, (1536,))
-        self.assertEqual(runtime.limit_prefill(request, 0, 1800), 1800)
+        # Once solved, cold prefills cut once at the DP mode to persist it.
+        self.assertEqual(runtime.limit_prefill(request, 0, 1800), 1536)
+
+        # Observed attention overlap still takes priority over the DP hint.
         runtime.lookup_overlap = 1024
         runtime.set_request_overlap(request, 0)
         output = Data(
@@ -629,3 +640,291 @@ class TestRuntime(TestCase):
                 non_blocking=True,
             )
         self.assertEqual(worker.runner.input_batch.num_accepted_tokens_cpu, [2, 1, 1])
+
+    def test_native_captures_preserve_all_aligned_prompt_chunks_and_cpu_persists_shared(self):
+        runtime = self.make_scheduler(speculative_tokens=3)
+        runtime.alignment = runtime.interval = runtime.coordinator.hash_block_size = 768
+        hashes = [str(i).encode() for i in range(60)]
+        null = Data(is_null=True, block_id=0)
+        blocks = [null] * 60
+        blocks[20] = Data(is_null=False, block_id=101, block_hash=None)
+        blocks[41] = Data(is_null=False, block_id=102, block_hash=None)
+        blocks[51] = Data(is_null=False, block_id=103, block_hash=None)
+        pool = Data(
+            get_cached_block=lambda key, group_ids: None,
+            cache_full_blocks=lambda *args, **kwargs: None,
+            null_block=null,
+        )
+        runtime.coordinator.block_pool = pool
+        runtime.native_managers = (Data(
+            kv_cache_group_id=1, block_size=768, block_pool=pool,
+            req_to_blocks={"req": blocks},
+        ),)
+        request = Data(
+            num_prompt_tokens=45000, block_hashes=hashes, has_encoder_inputs=False, num_preemptions=0,
+        )
+        runtime.set_request_overlap(request, 0)
+        output = Data(
+            scheduled_new_reqs=[Data(req_id="req", num_computed_tokens=0)],
+            scheduled_cached_reqs=Data(req_ids=[], num_computed_tokens=[], resumed_req_ids=set()),
+            num_scheduled_tokens={"req": 16128},
+            scheduled_spec_decode_tokens={},
+        )
+        plan1 = runtime.make_plan(output, {"req": request})
+        self.assertEqual(plan1.native_captures["req"].position, 16128)
+        self.assertEqual(plan1.captures, {})
+
+        # Second native chunk must also register a native checkpoint (matching native align).
+        output2 = Data(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=Data(
+                req_ids=["req"], num_computed_tokens=[16128], resumed_req_ids=set(),
+            ),
+            num_scheduled_tokens={"req": 16128},
+            scheduled_spec_decode_tokens={},
+        )
+        plan2 = runtime.make_plan(output2, {"req": request})
+        self.assertEqual(plan2.native_captures["req"].position, 32256)
+        self.assertEqual(plan2.captures, {})
+
+        # An observed overlap target persists to CPU (shared) and also registers native HBM.
+        runtime.lookup_overlap = 39936
+        runtime.set_request_overlap(request, 32256)
+        tokens3 = runtime.limit_prefill(request, 32256, 12744)
+        self.assertEqual(tokens3, 7680)
+        output3 = Data(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=Data(
+                req_ids=["req"], num_computed_tokens=[32256], resumed_req_ids=set(),
+            ),
+            num_scheduled_tokens={"req": tokens3},
+            scheduled_spec_decode_tokens={},
+        )
+        plan3 = runtime.make_plan(output3, {"req": request})
+        self.assertEqual(plan3.captures["req"][1], 39936)
+        self.assertIn(plan3.captures["req"][0], plan3.shared_captures)
+        self.assertEqual(plan3.native_captures["req"].position, 39936)
+
+    def test_async_scheduling_polls_copy_stream_without_blocking_sample_tokens(self):
+        runtime = self.make_scheduler()
+        key = (0, b"async-prefix")
+        worker = fake_capture_worker(16, 0, 8)
+        worker.pinned_copies = True
+        worker.runner = Data(
+            requests={"req": Data(num_computed_tokens=0)},
+            mamba_state_idx={"req": 0},
+            device="npu:0",
+            use_async_scheduling=True,
+        )
+        worker.state_blocks = lambda req_id, position: [({}, [2], 0)]
+        plan = CheckpointPlan({"req": (key, 512)}, {}, runtime.directory, 16, step_id=1)
+
+        events = []
+        ready = {"capture": False}
+
+        class FakeEvent:
+            def __init__(self):
+                self.synced = False
+                self.stream_name = None
+                events.append(self)
+
+            def record(self, stream):
+                self.stream_name = stream.name
+
+            def query(self):
+                return ready["capture"]
+
+            def synchronize(self):
+                self.synced = True
+
+        class FakeStream:
+            def __init__(self, device=None, name="copy"):
+                self.name = name
+                self.waited = []
+
+            def wait_event(self, ev):
+                self.waited.append(ev)
+
+        class StreamCtx:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __enter__(self):
+                return self.stream
+
+            def __exit__(self, *args):
+                return False
+
+        compute_stream = FakeStream(name="compute")
+        fake_torch = Data(
+            npu=Data(
+                Event=FakeEvent,
+                Stream=lambda device=None: FakeStream(device=device, name="copy"),
+                stream=StreamCtx,
+                current_stream=lambda device: compute_stream,
+            )
+        )
+
+        class Runner:
+            use_async_scheduling = True
+
+            def __init__(self):
+                self._sparse_pc_worker = worker
+                self.execute_model_state = None
+
+            def execute_model(self, scheduler_output):
+                self.execute_model_state = object()
+                return None
+
+            def _prepare_inputs(self, scheduler_output, scheduled_tokens):
+                return None
+
+            def sample_tokens(self):
+                return "async-output"
+
+        with (
+            patch.dict(modules, {
+                "torch": fake_torch,
+                "vllm_ascend.worker.model_runner_v1": Data(NPUModelRunner=Runner),
+            }),
+            patch(
+                "vllm_ascend_sparse_pc.runtime.capture_checkpoint_state",
+                return_value=({0: Tensor(8)}, {}),
+            ),
+        ):
+            _patch_model_runner()
+            runner = Runner()
+            runner.execute_model(Data(sparse_pc_plan=plan, num_scheduled_tokens={"req": 512}))
+            # Copy ran on dedicated copy stream waiting on forward_event.
+            self.assertEqual(len(events), 2)
+            self.assertEqual(events[0].stream_name, "compute")
+            self.assertEqual(events[1].stream_name, "copy")
+            self.assertEqual(worker.copy_stream.waited, [events[0]])
+            # sample_tokens must NOT block when capture is still running.
+            self.assertEqual(runner.sample_tokens(), "async-output")
+            self.assertFalse(events[1].synced)
+            self.assertEqual(worker.copy_wait_seconds, 0.0)
+            self.assertNotIn(key, runtime.directory.workers)
+            # Next execute_model adds a device-side wait_event (zero host sync).
+            runner.execute_model(Data(sparse_pc_plan=None, num_scheduled_tokens={}))
+            self.assertEqual(compute_stream.waited, [events[1]])
+            self.assertFalse(events[1].synced)
+            # Once DMA completes, polling publishes immediately without synchronize().
+            ready["capture"] = True
+            self.assertEqual(runner.sample_tokens(), "async-output")
+            self.assertFalse(events[1].synced)
+            self.assertEqual(runtime.directory.workers[key], 1)
+            self.assertEqual(worker.cache.gdn_used, 8)
+
+    def test_tp_workers_coordinate_evictions_despite_concurrent_pin_release(self):
+        runtime = self.make_scheduler()
+        directory = runtime.directory
+        k1, k2, k3 = (0, b"k1"), (0, b"k2"), (0, b"k3")
+        workers = [fake_capture_worker(16, rank, 8) for rank in range(2)]
+        for w in workers:
+            w.cache.put(k1, snapshot(512, 8))
+            w.cache.put(k2, snapshot(512, 8))
+            w.runner = Data(
+                requests={"req": Data(num_computed_tokens=0)},
+                mamba_state_idx={"req": 0},
+            )
+            w.state_blocks = lambda req_id, position: [({}, [2], 0)]
+        directory.workers[k1] = runtime.all_workers
+        directory.workers[k2] = runtime.all_workers
+        # k1 is pinned when rank 0 runs, then unpinned before rank 1 runs!
+        directory.pins[k1] = 1
+        plan = CheckpointPlan({"req": (k3, 512)}, {}, directory, 16, step_id=7)
+        with patch(
+            "vllm_ascend_sparse_pc.runtime.capture_checkpoint_state",
+            return_value=({0: Tensor(8)}, {}),
+        ):
+            workers[0].capture(plan, {"req": 512})
+            # Simulate concurrent scheduler update_from_output releasing k1.
+            del directory.pins[k1]
+            workers[1].capture(plan, {"req": 512})
+        # Both ranks must evict k2 and retain (k1, k3) with no zombie keys.
+        self.assertEqual(list(workers[0].cache.entries), [k1, k3])
+        self.assertEqual(list(workers[1].cache.entries), [k1, k3])
+        self.assertEqual(dict(directory.workers), {k1: runtime.all_workers, k3: runtime.all_workers})
+        runtime.finish_captures(plan)
+        self.assertEqual(dict(directory.evictions), {})
+
+    def test_dp_selects_highest_empirical_mass_position_with_large_budget(self):
+        with patch.dict(environ, {
+            "VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY": "hist_exp_decay",
+            "VLLM_ASCEND_SPARSE_PREFIX_CACHE_NUM_CHECKPOINTS": "8",
+            "VLLM_ASCEND_SPARSE_PREFIX_CACHE_LAPLACE_ALPHA": "1.0",
+        }):
+            runtime = self.make_scheduler(speculative_tokens=3)
+        runtime.coordinator.max_model_len = 16384
+        runtime.tracker = type(runtime.tracker)(
+            max_len=16384, budget=8, mode="exp_decay", bin_size=512, alpha=1.0,
+        )
+        for _ in range(50):
+            runtime.tracker.observe(3072)
+        runtime.tracker.solve()
+        request = Data(
+            num_prompt_tokens=4096, block_hashes=[str(i).encode() for i in range(8)],
+            has_encoder_inputs=False,
+        )
+        runtime.set_request_overlap(request, 0)
+        # Despite M=8 Laplace checkpoints, the proactive split targets the 3072 mode.
+        self.assertEqual(request._sparse_pc_dp_target, 3072)
+        self.assertEqual(runtime.limit_prefill(request, 0, 4096), 3072)
+
+    def test_pinned_buffer_recycling_and_finish_captures_pin_protection(self):
+        class PinnedTensor(Tensor):
+            def is_pinned(self):
+                return True
+
+        runtime = self.make_scheduler()
+        directory = runtime.directory
+        old_key, new_key = (0, b"old"), (0, b"new")
+        old_ckpt = RecurrentCheckpoint(512, {0: PinnedTensor(8)}, {})
+        worker = fake_capture_worker(8, 0, 8)
+        worker.pinned_copies = True
+        worker.cache.put(old_key, PrefixCheckpointStore({512: old_ckpt}))
+        directory.workers[old_key] = 1
+        worker.runner = Data(
+            requests={"req": Data(num_computed_tokens=0)},
+            mamba_state_idx={"req": 0},
+            device="npu:0",
+        )
+        worker.state_blocks = lambda req_id, position: [({}, [2], 0)]
+        plan = CheckpointPlan({"req": (new_key, 512)}, {}, directory, 8, step_id=1)
+
+        seen_reuse = []
+
+        def fake_capture(_caches, _block_ids, _index, _copy_funcs, *, device, pinned, reuse=None):
+            seen_reuse.append(reuse)
+            return {0: PinnedTensor(8)}, {}
+
+        event = Data(record=lambda stream: None, query=lambda: True, synchronize=lambda: None)
+        fake_torch = Data(npu=Data(Event=lambda: event, current_stream=lambda device: object()))
+        with (
+            patch.dict(modules, {"torch": fake_torch}),
+            patch("vllm_ascend_sparse_pc.runtime.capture_checkpoint_state", side_effect=fake_capture),
+        ):
+            worker.capture(plan, {"req": 512}, defer=False)
+        self.assertEqual(seen_reuse, [old_ckpt])
+        self.assertEqual(worker.free_buffers, [])
+        self.assertEqual(dict(directory.workers), {new_key: 1})
+
+        # Verify finish_captures protects pinned entries if put() would otherwise evict.
+        extra_key = (0, b"extra")
+        directory.pins[new_key] = 1
+        worker.inflight_captures.append(
+            Data(
+                step_id=2,
+                directory=directory,
+                items=[(extra_key, RecurrentCheckpoint(512, {0: PinnedTensor(8)}, {}), False)],
+                total_bytes=8,
+                event=None,
+            )
+        )
+        worker.inflight_bytes = 8
+        worker.inflight_keys.add(extra_key)
+        worker.finish_captures(blocking=True)
+        self.assertIsNotNone(worker.cache.get(new_key))
+        self.assertIsNone(worker.cache.get(extra_key))
+        self.assertEqual(len(worker.free_buffers), 1)

@@ -107,18 +107,21 @@ plugin's own `envs` module, mirroring vllm-ascend's names):
 
 ## Monkey-patch design
 
-Both strategies retain one checkpoint at the first eligible native prefill
-boundary of a new prefix. When attention lookup observes a deeper reusable
+Both strategies retain native GDN checkpoints at eligible aligned prompt
+prefill boundaries (spaced by at least `CHECKPOINT_INTERVAL`) in the vLLM
+block pool while keeping decode-phase and unselected MTP slots out of the
+Mamba prefix hash map. When attention lookup observes a deeper reusable
 prefix, the scheduler can add one cut to offload the exact GDN state at that
-boundary to CPU. Shared and reused CPU checkpoints receive retention priority,
-normally within 75% of each worker's budget.
+boundary to CPU and register its native slot. Shared and reused CPU
+checkpoints receive retention priority, normally within 75% of each worker's
+budget.
 
 With `hist_exp_decay`, the overlap histogram takes one sample per new
-admission. The solver periodically updates the placement and backtracks for
-each prompt length, using balanced positions during warmup. The resulting
-aligned positions can retain additional GDN checkpoints when they coincide
-with native prefill boundaries. Observed attention overlap drives any extra
-prefill split in both strategies.
+admission. During warmup, cold prefills keep native chunk boundaries without
+extra cuts. Once the DP solver produces an empirical placement, each cold
+prompt can add at most one proactive cut at the highest-mass DP mode and
+persist that checkpoint to CPU (in addition to native HBM) so the next
+matching request reuses it immediately even under HBM eviction pressure.
 Setting `GAMMA=0.99` and `REPLAN_INTERVAL=10` under the plugin's environment
 prefix follows the paper's update cadence and decay factor.
 
@@ -126,8 +129,11 @@ Native-boundary checkpoints reuse the existing recurrent and convolution
 state slots in the vLLM block pool. Each TP rank verifies the completed
 forward boundary and physical slot before the scheduler registers the exact
 prefix hash. These checkpoints follow the block pool's eviction lifecycle.
-For CPU checkpoints, a single event covers each batch of pinned D2H copies.
-The runner can enqueue native sampling before waiting and publishing.
+For CPU checkpoints, workers offload pinned D2H copies on a dedicated NPU
+copy stream with recycled pinned host buffers, coordinate evictions per
+capture step across TP ranks, and publish non-blockingly via `event.query()`
+under async scheduling instead of stalling `sample_tokens` on forward pass
+completion.
 
 For a FullAttention overlap of `P` tokens, the scheduler returns the largest
 aligned position `C <= P` that every rank can restore. Native checkpoints at

@@ -325,7 +325,11 @@ def _patch_model_runner() -> None:
         plan = getattr(scheduler_output, "sparse_pc_plan", None)
         worker = getattr(self, "_sparse_pc_worker", None)
         if worker is not None and worker.capture_directory is not None:
-            worker.finish_captures()
+            if hasattr(worker, "poll_captures"):
+                worker.poll_captures(blocking=False)
+                worker.wait_inflight_on_current_stream()
+            else:
+                worker.finish_captures()
         if plan is None:
             return original_execute(self, scheduler_output, *args, **kwargs)
         if worker is None:
@@ -348,7 +352,10 @@ def _patch_model_runner() -> None:
         try:
             return original_sample(self, *args, **kwargs)
         finally:
-            worker.finish_captures()
+            if getattr(self, "use_async_scheduling", False) and hasattr(worker, "poll_captures"):
+                worker.poll_captures(blocking=False)
+            else:
+                worker.finish_captures()
 
     @wraps(original_prepare)
     def prepare(self, scheduler_output, *args, **kwargs):

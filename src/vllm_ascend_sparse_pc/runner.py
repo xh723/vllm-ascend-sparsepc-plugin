@@ -64,17 +64,46 @@ def _view_from_spec(
 
     Mirrors ``_tensor_view_from_data_ptr`` in ``patch_mamba_utils.py`` so the
     sparse capture/restore path uses the same pointer arithmetic as the dense
-    mamba copy path.
+    mamba copy path, while also tolerating strided page-padded state tensors.
     """
     byte_offset = start_addr - state.data_ptr()
     element_size = state.element_size()
     if byte_offset < 0 or byte_offset % element_size != 0:
         raise RuntimeError("Invalid Mamba state copy pointer.")
     element_offset = byte_offset // element_size
-    flat_state = state.view(-1)
-    if element_offset + num_elements > flat_state.numel():
+    if not hasattr(state, "is_contiguous") or state.is_contiguous():
+        flat_state = state.view(-1)
+        if element_offset + num_elements > flat_state.numel():
+            raise RuntimeError("Mamba state copy range exceeds tensor storage.")
+        return flat_state.narrow(0, element_offset, num_elements)
+    import torch
+
+    storage = state.untyped_storage()
+    storage_offset = state.storage_offset() + element_offset
+    if (storage_offset + num_elements) * element_size > storage.nbytes():
         raise RuntimeError("Mamba state copy range exceeds tensor storage.")
-    return flat_state.narrow(0, element_offset, num_elements)
+    return torch.empty(0, dtype=state.dtype, device=state.device).set_(
+        storage, storage_offset, (num_elements,), (1,)
+    )
+
+
+def _reuse_pinned_tensor(
+    reuse_map: dict[int, "torch.Tensor"] | None,
+    layer_idx: int,
+    view: "torch.Tensor",
+) -> "torch.Tensor | None":
+    if reuse_map is None:
+        return None
+    buf = reuse_map.get(layer_idx)
+    if (
+        buf is not None
+        and buf.shape == view.shape
+        and buf.dtype == view.dtype
+        and buf.device.type == "cpu"
+        and buf.is_pinned()
+    ):
+        return buf
+    return None
 
 
 def capture_checkpoint_state(
@@ -85,6 +114,7 @@ def capture_checkpoint_state(
     *,
     device: str | None = None,
     pinned: bool = False,
+    reuse: RecurrentCheckpoint | None = None,
 ) -> tuple[dict[int, "torch.Tensor"], dict[int, "torch.Tensor"]]:
     """Extract ``(recurrent_states, conv_states)`` at ``src_block_idx``.
 
@@ -92,7 +122,9 @@ def capture_checkpoint_state(
     ``i`` (i.e. ``attention.kv_cache[0]`` / ``[1]``), and ``state_copy_funcs``
     is ``(get_conv_copy_spec, get_temporal_copy_spec)``. Returns dicts keyed by
     the same layer index. With ``pinned=True``, the caller waits for the
-    asynchronous CPU copies before using or publishing the tensors.
+    asynchronous CPU copies before using or publishing the tensors. When
+    ``reuse`` is provided, matching pinned host buffers are overwritten in place
+    to avoid repeated pinned host allocations.
     """
     if pinned:
         import torch
@@ -100,6 +132,8 @@ def capture_checkpoint_state(
     conv_func, temporal_func = state_copy_funcs
     recurrent: dict[int, "torch.Tensor"] = {}
     conv: dict[int, "torch.Tensor"] = {}
+    reuse_conv = reuse.conv_states if reuse is not None else None
+    reuse_rec = reuse.recurrent_states if reuse is not None else None
     for layer_idx, (conv_state, ssm_state) in kv_caches_by_layer.items():
         conv_spec = conv_func(conv_state, block_ids, src_block_idx, 1)
         temporal_spec = temporal_func(ssm_state, block_ids, src_block_idx, 1)
@@ -110,14 +144,23 @@ def capture_checkpoint_state(
             ssm_state, temporal_spec.start_addr, temporal_spec.num_elements
         )
         if pinned:
-            conv[layer_idx] = torch.empty(
-                conv_view.shape, dtype=conv_view.dtype, device="cpu", pin_memory=True
-            )
-            recurrent[layer_idx] = torch.empty(
-                recurrent_view.shape, dtype=recurrent_view.dtype, device="cpu", pin_memory=True
-            )
-            conv[layer_idx].copy_(conv_view, non_blocking=True)
-            recurrent[layer_idx].copy_(recurrent_view, non_blocking=True)
+            conv_buf = _reuse_pinned_tensor(reuse_conv, layer_idx, conv_view)
+            if conv_buf is None:
+                conv_buf = torch.empty(
+                    conv_view.shape, dtype=conv_view.dtype, device="cpu", pin_memory=True
+                )
+            rec_buf = _reuse_pinned_tensor(reuse_rec, layer_idx, recurrent_view)
+            if rec_buf is None:
+                rec_buf = torch.empty(
+                    recurrent_view.shape,
+                    dtype=recurrent_view.dtype,
+                    device="cpu",
+                    pin_memory=True,
+                )
+            conv[layer_idx] = conv_buf
+            recurrent[layer_idx] = rec_buf
+            conv_buf.copy_(conv_view, non_blocking=True)
+            rec_buf.copy_(recurrent_view, non_blocking=True)
         else:
             conv[layer_idx] = conv_view.clone() if device is None else conv_view.to(device, copy=True)
             recurrent[layer_idx] = (
