@@ -284,42 +284,113 @@ class TestRuntime(TestCase):
         self.assertEqual(runtime.find_longest_cache_hit(hashes, 1536)[1], 512)
         runtime.release(runtime.lookup_pins)
 
-    def test_dp_captures_multiple_planned_positions_on_a_cold_prompt(self):
+    def test_dp_uses_observed_overlap_without_cutting_cold_prefill(self):
         with patch.dict(environ, {
             "VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY": "hist_exp_decay",
-            "VLLM_ASCEND_SPARSE_PREFIX_CACHE_NUM_CHECKPOINTS": "2",
+            "VLLM_ASCEND_SPARSE_PREFIX_CACHE_NUM_CHECKPOINTS": "1",
             "VLLM_ASCEND_SPARSE_PREFIX_CACHE_LAPLACE_ALPHA": "0",
         }):
             runtime = self.make_scheduler(speculative_tokens=3)
-        for position in (512, 1536):
-            runtime.tracker.observe(position)
+        runtime.tracker.observe(1536)
         runtime.tracker.solve()
         request = Data(
             num_prompt_tokens=1800, block_hashes=[b"a", b"b", b"c"], has_encoder_inputs=False,
         )
         runtime.set_request_overlap(request, 0)
+        self.assertEqual(request._sparse_pc_positions, (1536,))
+        self.assertEqual(runtime.limit_prefill(request, 0, 1800), 1800)
+        runtime.lookup_overlap = 1024
+        runtime.set_request_overlap(request, 0)
         output = Data(
             scheduled_new_reqs=[Data(req_id="req", num_computed_tokens=0)],
             scheduled_cached_reqs=Data(req_ids=[], num_computed_tokens=[], resumed_req_ids=set()),
-            num_scheduled_tokens={},
+            num_scheduled_tokens={"req": runtime.limit_prefill(request, 0, 1800)},
             scheduled_spec_decode_tokens={},
         )
-        captured = []
-        for start in (0, 512, 1536):
-            if start:
-                output.scheduled_new_reqs = []
-                output.scheduled_cached_reqs.req_ids = ["req"]
-                output.scheduled_cached_reqs.num_computed_tokens = [start]
-            output.num_scheduled_tokens["req"] = runtime.limit_prefill(request, start, 1800 - start)
-            plan = runtime.make_plan(output, {"req": request})
-            if plan is not None:
-                self.assertFalse(plan.refresh_on_restore)
-                self.assertEqual(plan.shared_captures, set())
-                captured.append(plan.captures["req"][1])
-                runtime.finish_captures(plan)
-        self.assertEqual(captured, [512, 1536])
+        plan = runtime.make_plan(output, {"req": request})
+        self.assertEqual(plan.captures, {"req": ((0, b"b"), 1024)})
+        self.assertEqual(plan.shared_captures, {(0, b"b")})
+        self.assertEqual(runtime.prefill_splits, 1)
         self.assertEqual(runtime.new_prompt_tokens, 1800)
-        self.assertEqual(runtime.tracker.n_obs, 3)
+        self.assertEqual(runtime.tracker.n_obs, 2)
+
+    def test_native_checkpoint_publication_requires_exact_state_on_all_ranks(self):
+        runtime = self.make_scheduler()
+        hashes = [b"first", b"second", b"third"]
+        null = Data(is_null=True, block_id=0)
+        block = Data(is_null=False, block_id=41, block_hash=None)
+        cached = {}
+
+        def cache_full_blocks(request, blocks, start, end, block_size, group):
+            self.assertEqual((start, end, block_size, group), (1, 2, 512, 1))
+            key = request.block_hashes[end - 1]
+            blocks[start].block_hash = key
+            cached[key] = blocks[start]
+
+        pool = Data(
+            get_cached_block=lambda key, group_ids: [cached[key]] if key in cached else None,
+            cache_full_blocks=cache_full_blocks,
+            null_block=null,
+        )
+        runtime.coordinator.block_pool = pool
+        runtime.native_managers = (Data(
+            kv_cache_group_id=1, block_size=512, block_pool=pool,
+            req_to_blocks={"source": [null, block]},
+        ),)
+        source = Data(num_prompt_tokens=1800, block_hashes=hashes, num_preemptions=0)
+        runtime.set_request_overlap(source, 0)
+        output = Data(
+            scheduled_new_reqs=[Data(req_id="source", num_computed_tokens=0)],
+            scheduled_cached_reqs=Data(req_ids=[], num_computed_tokens=[], resumed_req_ids=set()),
+            num_scheduled_tokens={"source": 1024},
+            scheduled_spec_decode_tokens={},
+        )
+        requests = {"source": source}
+        plan = runtime.make_plan(output, requests)
+        self.assertFalse(plan.captures)
+        self.assertEqual(plan.native_captures["source"].block_ids, (41,))
+        runner = Data(
+            requests={"source": Data(num_computed_tokens=0, block_ids=[[], [0, 41]])},
+            mamba_state_idx={"source": 1},
+        )
+        worker = fake_capture_worker(16, 0, 8)
+        worker.runner = runner
+        worker.groups = {1: (Data(block_size=512), [])}
+        worker.validate_native_captures(plan, output.num_scheduled_tokens)
+        worker.rank_mask = 2
+        runner.requests["source"].num_computed_tokens = 1
+        worker.validate_native_captures(plan, output.num_scheduled_tokens)
+        runtime.publish_native(plan, requests)
+        runtime.finish_captures(plan)
+        self.assertEqual(cached, {})
+
+        runtime.set_request_overlap(source, 0)
+        new_plan = runtime.make_plan(output, requests)
+        runner.requests["source"].num_computed_tokens = 0
+        worker.validate_native_captures(plan, output.num_scheduled_tokens)
+        self.assertEqual(runtime.directory.native_ready[new_plan.native_captures["source"].ticket], 0)
+        for worker.rank_mask in (1, 2):
+            worker.validate_native_captures(new_plan, output.num_scheduled_tokens)
+        self.assertEqual(runtime.find_longest_cache_hit(hashes, 1800)[1], 0)
+        runtime.publish_native(new_plan, requests)
+        runtime.finish_captures(new_plan)
+        self.assertEqual(runtime.find_longest_cache_hit(hashes, 1800), (([1, 2], [null, block]), 1024))
+        self.assertTrue(runtime.lookup_native)
+        runtime.set_request_overlap(source, 1024)
+        output.scheduled_new_reqs[0].num_computed_tokens = 1024
+        output.num_scheduled_tokens["source"] = 776
+        restore_plan = runtime.make_plan(output, requests)
+        self.assertEqual(restore_plan.native_restores, {"source": 1024})
+        self.assertEqual(restore_plan.restores, {})
+        self.assertEqual(runtime.find_longest_cache_hit(hashes, 1000)[1], 0)
+
+        deeper = runtime.key(hashes, 1536)
+        runtime.directory.workers[deeper] = runtime.all_workers
+        runtime.lookup_pins = Counter()
+        runtime.lookup_snapshot = None
+        self.assertEqual(runtime.find_longest_cache_hit(hashes, 1800), (([1, 2, 3], []), 1536))
+        self.assertFalse(runtime.lookup_native)
+        runtime.release(runtime.lookup_pins)
 
     def test_mamba_allocation_accounts_for_private_source(self):
         null = object()
@@ -344,6 +415,8 @@ class TestRuntime(TestCase):
         _patch_mamba_manager(manager)
         self.assertEqual(manager.get_num_blocks_to_allocate("req", 2500, [], 1024, 2500), 5)
         self.assertEqual(manager.allocate_new_computed_blocks("req", [], 1024, 0), ("req", (), 0, 1024))
+        blocks = [null, object()]
+        self.assertEqual(manager.allocate_new_computed_blocks("req", blocks, 1024, 0), ("req", blocks, 1024, 0))
         self.assertIsNone(manager.cache_blocks("req", 2048))
 
     def test_accepts_normalized_qwen_mtp_with_matching_state_slots(self):
@@ -534,20 +607,25 @@ class TestRuntime(TestCase):
         worker.cache = SparsePrefixCache(16)
         worker.cache.put(key, snapshot(position, 16))
         worker.runner = Data(
-            requests={"restored": Data(num_computed_tokens=position)},
+            requests={
+                "restored": Data(num_computed_tokens=position),
+                "native": Data(num_computed_tokens=position),
+            },
             input_batch=Data(
-                num_accepted_tokens_cpu=[2, 4],
-                req_id_to_index={"decoding": 0, "restored": 1},
+                num_accepted_tokens_cpu=[2, 4, 3],
+                req_id_to_index={"decoding": 0, "restored": 1, "native": 2},
             ),
         )
         worker.copy_funcs = None
         worker.pinned_copies = True
         worker.state_blocks = lambda req_id, pos: [({}, [12], 0)]
-        plan = CheckpointPlan({}, {"restored": (key, position)}, None, 16)
+        plan = CheckpointPlan(
+            {}, {"restored": (key, position)}, None, 16, native_restores={"native": position},
+        )
         with patch("vllm_ascend_sparse_pc.runtime.restore_checkpoint_state") as copy:
             worker.restore(plan)
             copy.assert_called_once_with(
                 worker.cache.get(key).checkpoints[position], {}, [12], 0, None,
                 non_blocking=True,
             )
-        self.assertEqual(worker.runner.input_batch.num_accepted_tokens_cpu, [2, 1])
+        self.assertEqual(worker.runner.input_batch.num_accepted_tokens_cpu, [2, 1, 1])

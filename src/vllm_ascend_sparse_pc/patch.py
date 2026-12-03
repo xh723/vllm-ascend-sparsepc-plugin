@@ -230,8 +230,11 @@ def install_sparse_cache(
     scheduler, runtime: SparseCacheScheduler, mamba_ids: list[int]
 ) -> None:
     coordinator = runtime.coordinator
-    for group_id in mamba_ids:
-        _patch_mamba_manager(coordinator.single_type_managers[group_id])
+    runtime.native_managers = tuple(
+        coordinator.single_type_managers[group_id] for group_id in sorted(mamba_ids)
+    )
+    for manager in runtime.native_managers:
+        _patch_mamba_manager(manager)
     coordinator.find_longest_cache_hit = runtime.find_longest_cache_hit
 
     original_split = scheduler._mamba_block_aligned_split
@@ -243,6 +246,7 @@ def install_sparse_cache(
 
     def lookup(request, *args, **kwargs):
         runtime.lookup_overlap = 0
+        runtime.lookup_native = False
         result = original_lookup(request, *args, **kwargs)
         runtime.set_request_overlap(request, result[1])
         return result
@@ -279,10 +283,12 @@ def install_sparse_cache(
             runtime.lookup_pins = None
 
     def update(scheduler_output, *args, **kwargs):
+        plan = getattr(scheduler_output, "sparse_pc_plan", None)
         try:
+            if plan is not None:
+                runtime.publish_native(plan, scheduler.requests)
             return original_update(scheduler_output, *args, **kwargs)
         finally:
-            plan = getattr(scheduler_output, "sparse_pc_plan", None)
             if plan is not None:
                 runtime.finish_captures(plan)
                 runtime.release(Counter(key for key, _ in plan.restores.values()))
@@ -325,6 +331,8 @@ def _patch_model_runner() -> None:
         if worker is None:
             self._sparse_pc_worker = worker = SparseCacheWorker(self, plan.budget)
         result = original_execute(self, scheduler_output, *args, **kwargs)
+        if plan.native_captures:
+            worker.validate_native_captures(plan, scheduler_output.num_scheduled_tokens)
         if plan.captures:
             worker.capture(
                 plan, scheduler_output.num_scheduled_tokens,
@@ -346,7 +354,7 @@ def _patch_model_runner() -> None:
     def prepare(self, scheduler_output, *args, **kwargs):
         result = original_prepare(self, scheduler_output, *args, **kwargs)
         plan = getattr(scheduler_output, "sparse_pc_plan", None)
-        if plan is not None and plan.restores:
+        if plan is not None and (plan.restores or plan.native_restores):
             # Input preparation has remapped acceptance counts. Restore before the
             # native align copy reads the state and the accepted-token offset.
             self._sparse_pc_worker.restore(plan)

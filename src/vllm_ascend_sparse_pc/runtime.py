@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import logging
-from bisect import bisect_right
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -25,6 +24,15 @@ CheckpointLocation = tuple[CheckpointKey, int]
 
 
 @dataclass(frozen=True)
+class NativeCapture:
+    key: CheckpointKey
+    position: int
+    block_ids: tuple[int, ...]
+    preemptions: int
+    ticket: int
+
+
+@dataclass(frozen=True)
 class CheckpointDirectory:
     """Shared metadata. The tensors stay in the worker that captured them."""
 
@@ -32,6 +40,7 @@ class CheckpointDirectory:
     pins: Any
     generation: Any
     lock: Any
+    native_ready: Any
 
     def __deepcopy__(self, memo):
         # Ascend copies SchedulerOutput on the MTP startup path. Its copy
@@ -46,7 +55,8 @@ class CheckpointPlan:
     directory: CheckpointDirectory
     budget: int
     shared_captures: set[CheckpointKey] = field(default_factory=set)
-    refresh_on_restore: bool = True
+    native_captures: dict[str, NativeCapture] = field(default_factory=dict)
+    native_restores: dict[str, int] = field(default_factory=dict)
 
 
 class SparseCacheScheduler:
@@ -68,7 +78,11 @@ class SparseCacheScheduler:
         self.prefill_splits = self.planned_captures = self.logged_lookups = 0
         self.new_prompt_tokens = self.new_overlap_tokens = self.new_restore_tokens = 0
         self.resumed_restore_tokens = 0
+        self.native_restore_tokens = self.native_checkpoints = 0
+        self.planned_native_checkpoints = 0
         self.lookup_overlap = 0
+        self.lookup_native = False
+        self.native_managers = ()
         self.lookup_pins: Counter[CheckpointKey] | None = None
         self.lookup_snapshot: dict[CheckpointKey, int] | None = None
         self.pending_captures: set[CheckpointKey] = set()
@@ -95,7 +109,7 @@ class SparseCacheScheduler:
         self.manager = get_context("spawn").Manager()
         self.directory = CheckpointDirectory(
             self.manager.dict(), self.manager.dict(), self.manager.Value("i", 0),
-            self.manager.RLock(),
+            self.manager.RLock(), self.manager.dict(),
         )
 
     def key(self, block_hashes, position: int) -> CheckpointKey:
@@ -134,7 +148,17 @@ class SparseCacheScheduler:
                 attention_hits[group_id] = blocks, spec.block_size
             if not overlap:
                 break
-        hit = self.reserve_hit(block_hashes, overlap)
+        native_position = 0
+        native_blocks = ()
+        for position in range(overlap // self.alignment * self.alignment, 0, -self.alignment):
+            if not self.native_managers:
+                break
+            if blocks := self.get_native_blocks(block_hashes, position):
+                native_position, native_blocks = position, blocks
+                break
+        cpu_position = self.reserve_hit(block_hashes, overlap, minimum=native_position)
+        hit = max(cpu_position, native_position)
+        self.lookup_native = native_position > cpu_position
         self.lookup_overlap = overlap
         self.lookups += 1
         self.attention_tokens += overlap
@@ -142,16 +166,29 @@ class SparseCacheScheduler:
         hits = [[] for _ in coordinator.kv_cache_config.kv_cache_groups]
         for group_id, (blocks, block_size) in attention_hits.items():
             hits[group_id] = blocks[:hit // block_size]
+        if self.lookup_native:
+            for manager, block in zip(self.native_managers, native_blocks):
+                hits[manager.kv_cache_group_id] = (
+                    [coordinator.block_pool.null_block] * (hit // manager.block_size - 1) + [block]
+                )
         return tuple(hits), hit
 
-    def reserve_hit(self, block_hashes, overlap: int) -> int:
-        if overlap < self.alignment or self.lookup_pins is None:
+    def get_native_blocks(self, block_hashes, position: int):
+        if not self.native_managers:
+            return None
+        return self.coordinator.block_pool.get_cached_block(
+            self.key(block_hashes, position)[1],
+            [manager.kv_cache_group_id for manager in self.native_managers],
+        )
+
+    def reserve_hit(self, block_hashes, overlap: int, minimum: int = 0) -> int:
+        if overlap < minimum + self.alignment or self.lookup_pins is None:
             return 0
         directory = self.directory
         if self.lookup_snapshot is None:
             self.lookup_snapshot = directory.workers.copy()
         start = overlap // self.alignment * self.alignment
-        for position in range(start, 0, -self.alignment):
+        for position in range(start, minimum, -self.alignment):
             key = self.key(block_hashes, position)
             if self.lookup_snapshot.get(key) != self.all_workers:
                 continue
@@ -180,6 +217,7 @@ class SparseCacheScheduler:
             self.generation += 1
             self.directory.generation.value = self.generation
             self.directory.workers.clear()
+            self.directory.native_ready.clear()
         self.lookup_snapshot = None
         self.pending_captures.clear()
 
@@ -187,14 +225,13 @@ class SparseCacheScheduler:
         # Request owns the hint across chunks. A new lookup also resets it on
         # admission retries or after preemption.
         request._sparse_pc_overlap = self.lookup_overlap
+        request._sparse_pc_native_hit = self.lookup_native
         request._sparse_pc_last_checkpoint = hit
         if self.tracker is not None:
             positions = self.tracker.get_positions(request.num_prompt_tokens, replan=False)
             request._sparse_pc_positions = tuple(sorted({
                 pos // self.alignment * self.alignment for pos in positions if pos >= self.alignment
             }))
-            request._sparse_pc_target = 0
-            return
         target = min(self.lookup_overlap, request.num_prompt_tokens)
         target = target // self.alignment * self.alignment
         request._sparse_pc_target = target if target - hit >= self.interval else 0
@@ -202,6 +239,8 @@ class SparseCacheScheduler:
     def checkpoint_exists(self, request, position: int) -> bool:
         key = self.key(request.block_hashes, position)
         if key in self.pending_captures:
+            return True
+        if self.get_native_blocks(request.block_hashes, position):
             return True
         if self.lookup_snapshot is None:
             self.lookup_snapshot = self.directory.workers.copy()
@@ -218,25 +257,6 @@ class SparseCacheScheduler:
 
     def limit_prefill(self, request, start: int, tokens: int) -> int:
         request._sparse_pc_split_end = 0
-        positions = getattr(request, "_sparse_pc_positions", ())
-        if self.tracker is not None:
-            request._sparse_pc_target = 0
-            end = start + tokens
-            for target in positions[bisect_right(positions, start):]:
-                if target > end:
-                    break
-                if (
-                    self.speculative_tokens and target - start <= self.speculative_tokens + 1
-                    or target < end and not self.can_split_at(request, start, target)
-                    or self.checkpoint_exists(request, target)
-                ):
-                    continue
-                request._sparse_pc_target = target
-                if target < end:
-                    request._sparse_pc_split_end = target
-                return target - start
-            return tokens
-
         target = getattr(request, "_sparse_pc_target", 0)
         if not start < target < start + tokens or not self.can_split_at(request, start, target):
             return tokens
@@ -250,6 +270,8 @@ class SparseCacheScheduler:
     def make_plan(self, output, requests) -> CheckpointPlan | None:
         captures: dict[str, CheckpointLocation] = {}
         restores: dict[str, CheckpointLocation] = {}
+        native_captures: dict[str, NativeCapture] = {}
+        native_restores: dict[str, int] = {}
         shared_captures: set[CheckpointKey] = set()
         cached = output.scheduled_cached_reqs
         starts = dict(zip(cached.req_ids, cached.num_computed_tokens))
@@ -264,10 +286,14 @@ class SparseCacheScheduler:
             overlap = getattr(request, "_sparse_pc_overlap", 0)
             if req_id in new_starts or req_id in cached.resumed_req_ids:
                 if start > 0:
-                    key = self.key(request.block_hashes, start)
-                    if not self.lookup_pins or self.lookup_pins[key] == 0:
-                        raise RuntimeError("Sparse prefix cache scheduled an unreserved checkpoint")
-                    restores[req_id] = key, start
+                    if getattr(request, "_sparse_pc_native_hit", False):
+                        native_restores[req_id] = start
+                        self.native_restore_tokens += start
+                    else:
+                        key = self.key(request.block_hashes, start)
+                        if not self.lookup_pins or self.lookup_pins[key] == 0:
+                            raise RuntimeError("Sparse prefix cache scheduled an unreserved checkpoint")
+                        restores[req_id] = key, start
                     self.dispatched_restores += 1
                     self.max_restore_position = max(self.max_restore_position, start)
                 self.admitted_attention_tokens += overlap
@@ -287,7 +313,8 @@ class SparseCacheScheduler:
             if target and end >= target:
                 request._sparse_pc_target = 0
             at_target = end == target
-            cold_capture = self.tracker is None and not overlap and not last_checkpoint
+            cold_capture = not overlap and not last_checkpoint and end >= self.interval
+            dp_boundary = end > last_checkpoint and end in getattr(request, "_sparse_pc_positions", ())
             if (
                 tokens > 0
                 and end <= request.num_prompt_tokens
@@ -296,15 +323,25 @@ class SparseCacheScheduler:
                 # metadata in a mixed batch and write state into draft slots.
                 and (not self.speculative_tokens or tokens > self.speculative_tokens + 1)
                 and end % self.alignment == 0
-                and (at_target or (cold_capture and end >= self.interval))
+                and (at_target or cold_capture or dp_boundary)
             ):
                 request._sparse_pc_last_checkpoint = end
                 if not self.checkpoint_exists(request, end):
                     key = self.key(request.block_hashes, end)
-                    captures[req_id] = key, end
+                    if self.native_managers and not at_target:
+                        blocks = self.native_slots(req_id, end)
+                        if blocks is None:
+                            continue
+                        self.planned_native_checkpoints += 1
+                        native_captures[req_id] = NativeCapture(
+                            key, end, tuple(block.block_id for block in blocks),
+                            request.num_preemptions, self.planned_native_checkpoints,
+                        )
+                    else:
+                        captures[req_id] = key, end
+                        if at_target:
+                            shared_captures.add(key)
                     self.pending_captures.add(key)
-                    if at_target and self.tracker is None:
-                        shared_captures.add(key)
         self.planned_captures += len(captures)
         if self.lookups - self.logged_lookups >= 100:
             self.logged_lookups = self.lookups
@@ -314,23 +351,68 @@ class SparseCacheScheduler:
                 "scheduled restore tokens=%d, restores=%d, max restore position=%d, "
                 "extra prefill splits=%d, planned captures=%d, "
                 "new prompt tokens=%d, new overlap tokens=%d, new restore tokens=%d, "
-                "resumed restore tokens=%d.",
+                "resumed restore tokens=%d, native restore tokens=%d, "
+                "planned native checkpoints=%d, native checkpoints=%d.",
                 self.lookups, self.attention_tokens, self.candidate_tokens,
                 self.admitted_attention_tokens, self.dispatched_reused_tokens,
                 self.dispatched_restores, self.max_restore_position,
                 self.prefill_splits, self.planned_captures,
                 self.new_prompt_tokens, self.new_overlap_tokens,
                 self.new_restore_tokens, self.resumed_restore_tokens,
+                self.native_restore_tokens, self.planned_native_checkpoints, self.native_checkpoints,
             )
-        if captures or restores:
+        if captures or restores or native_captures or native_restores:
+            if native_captures:
+                self.directory.native_ready.update({
+                    capture.ticket: 0 for capture in native_captures.values()
+                })
             return CheckpointPlan(
                 captures, restores, self.directory, self.budget, shared_captures,
-                refresh_on_restore=self.tracker is None,
+                native_captures=native_captures, native_restores=native_restores,
             )
         return None
 
+    def native_slots(self, req_id: str, position: int):
+        slots = []
+        for manager in self.native_managers:
+            blocks = manager.req_to_blocks.get(req_id, ())
+            index = position // manager.block_size - 1
+            if not 0 <= index < len(blocks) or blocks[index].is_null or blocks[index].block_hash is not None:
+                return None
+            slots.append(blocks[index])
+        return slots
+
+    def publish_native(self, plan: CheckpointPlan, requests) -> None:
+        for req_id, capture in plan.native_captures.items():
+            with self.directory.lock:
+                ready = self.directory.native_ready.pop(capture.ticket, 0)
+            request = requests.get(req_id)
+            position = capture.position
+            if (
+                ready != self.all_workers or request is None or capture.key[0] != self.generation
+                or request.num_preemptions != capture.preemptions
+                or len(request.block_hashes) < position // self.coordinator.hash_block_size
+                or self.key(request.block_hashes, position) != capture.key
+            ):
+                continue
+            slots = self.native_slots(req_id, position)
+            if not slots or tuple(block.block_id for block in slots) != capture.block_ids:
+                continue
+            if self.get_native_blocks(request.block_hashes, position):
+                continue
+            # Register only the completed state slot. Unselected states and
+            # MTP draft slots never enter the Mamba prefix hash map.
+            for manager in self.native_managers:
+                end = position // manager.block_size
+                manager.block_pool.cache_full_blocks(
+                    request, manager.req_to_blocks[req_id], end - 1, end,
+                    manager.block_size, manager.kv_cache_group_id,
+                )
+            self.native_checkpoints += 1
+
     def finish_captures(self, plan: CheckpointPlan) -> None:
         self.pending_captures.difference_update(key for key, _ in plan.captures.values())
+        self.pending_captures.difference_update(capture.key for capture in plan.native_captures.values())
 
     def replan(self) -> None:
         tracker = self.tracker
@@ -420,8 +502,39 @@ class SparseCacheWorker:
             # The checkpoint is a committed state in the base slot. A previous
             # decode row's acceptance offset would select uninitialized slots.
             batch.num_accepted_tokens_cpu[batch.req_id_to_index[req_id]] = 1
-            if plan.refresh_on_restore:
-                self.cache.mark_reused(key)
+            self.cache.mark_reused(key)
+        for req_id, position in plan.native_restores.items():
+            if self.runner.requests[req_id].num_computed_tokens != position:
+                raise RuntimeError(f"Native GDN restore boundary changed at token {position}")
+            batch.num_accepted_tokens_cpu[batch.req_id_to_index[req_id]] = 1
+
+    def validate_native_captures(
+        self, plan: CheckpointPlan, scheduled_tokens: Mapping[str, int],
+    ) -> None:
+        valid = []
+        for req_id, capture in plan.native_captures.items():
+            request = self.runner.requests[req_id]
+            position = capture.position
+            if request.num_computed_tokens + scheduled_tokens[req_id] != position:
+                continue
+            block_ids = []
+            for group_id, (spec, _) in self.groups.items():
+                index = position // spec.block_size - 1
+                if (
+                    index != self.runner.mamba_state_idx.get(req_id)
+                    or not 0 <= index < len(request.block_ids[group_id])
+                ):
+                    break
+                block_ids.append(request.block_ids[group_id][index])
+            if tuple(block_ids) == capture.block_ids:
+                valid.append(capture.ticket)
+        if valid:
+            directory = plan.directory
+            with directory.lock:
+                for ticket in valid:
+                    ready = directory.native_ready.get(ticket)
+                    if ready is not None:
+                        directory.native_ready[ticket] = ready | self.rank_mask
 
     def capture(
         self, plan: CheckpointPlan, scheduled_tokens: Mapping[str, int], *, defer: bool = False,
