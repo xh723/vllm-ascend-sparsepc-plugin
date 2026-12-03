@@ -303,10 +303,11 @@ class HistogramTracker:
         j = min(j_bin, N)
         return backtrack(all_back, M, j)
 
-    def get_positions(self, seq_len: int) -> list[int]:
+    def get_positions(self, seq_len: int, *, replan: bool = True) -> list[int]:
         """Get checkpoint positions for a request of the given length."""
         if (
-            self.mode in ("periodic", "exp_decay")
+            replan
+            and self.mode in ("periodic", "exp_decay")
             and self._dirty
             and self.n_obs > 0
             and self.replan_interval > 0

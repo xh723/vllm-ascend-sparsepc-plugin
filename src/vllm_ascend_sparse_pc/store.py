@@ -105,6 +105,18 @@ class SparsePrefixCache:
     ) -> bool:
         return self._evictions(key, size, protected, shared) is not None
 
+    def make_room(
+        self, key: Hashable, size: int, protected: Collection[Hashable], *, shared: bool,
+    ) -> list[Hashable] | None:
+        """Evict entries to fit an incoming allocation, or leave the cache intact."""
+        evicted = self._evictions(key, size, protected, shared)
+        if evicted is None:
+            return None
+        for candidate in evicted:
+            self.gdn_used -= self.entries.pop(candidate)[1]
+            self.reused_bytes -= self.reused.pop(candidate, 0)
+        return evicted
+
     def put(
         self,
         key: Hashable,
@@ -116,12 +128,9 @@ class SparsePrefixCache:
         """Insert a store and report evictions. Protected entries stay live."""
         _truncate_gdn(store, self.gdn_budget)
         gdn_b = store.gdn_bytes()
-        evicted = self._evictions(key, gdn_b, protected, shared)
+        evicted = self.make_room(key, gdn_b, protected, shared=shared)
         if evicted is None:
             return []
-        for candidate in evicted:
-            self.gdn_used -= self.entries.pop(candidate)[1]
-            self.reused_bytes -= self.reused.pop(candidate, 0)
         previous = self.entries.pop(key, None)
         if previous is not None:
             self.gdn_used -= previous[1]

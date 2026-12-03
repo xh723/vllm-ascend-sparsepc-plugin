@@ -48,7 +48,11 @@ def fake_capture_worker(budget, rank, checkpoint_bytes):
     worker.rank_mask = 1 << rank
     worker.checkpoint_bytes = checkpoint_bytes
     worker.capture_attempts = worker.captured_bytes = worker.capture_evictions = 0
-    worker.copy_seconds = 0.0
+    worker.logged_capture_attempts = 0
+    worker.copy_submit_seconds = worker.copy_wait_seconds = 0.0
+    worker.capture_batch = []
+    worker.capture_batch_bytes = 0
+    worker.capture_directory = worker.capture_event = None
     worker.copy_funcs = None
     worker.pinned_copies = False
     return worker
@@ -157,7 +161,6 @@ class TestRuntime(TestCase):
 
     def test_exact_chunk_end_and_restore_plan(self):
         runtime = self.make_scheduler()
-        runtime.positions = [512, 1536]
         hashes = [b"first", b"second", b"third"]
         request = Data(num_prompt_tokens=1800, block_hashes=hashes, has_encoder_inputs=False)
         self.assertEqual(runtime.limit_prefill(request, 0, 1800), 1800)
@@ -273,13 +276,50 @@ class TestRuntime(TestCase):
         self.assertEqual(runtime.tracker.n_obs, 0)
         runtime.tracker.observe(runtime.lookup_overlap)
         runtime.replan()
-        self.assertEqual(runtime.positions, [512])
+        self.assertEqual(runtime.tracker.get_positions(4096, replan=False), [512])
         runtime.find_longest_cache_hit(hashes, 1536)
         runtime.tracker.observe(runtime.lookup_overlap)
         runtime.replan()
-        self.assertEqual(runtime.positions, [1536])
+        self.assertEqual(runtime.tracker.get_positions(4096, replan=False), [1536])
         self.assertEqual(runtime.find_longest_cache_hit(hashes, 1536)[1], 512)
         runtime.release(runtime.lookup_pins)
+
+    def test_dp_captures_multiple_planned_positions_on_a_cold_prompt(self):
+        with patch.dict(environ, {
+            "VLLM_ASCEND_SPARSE_PREFIX_CACHE_STRATEGY": "hist_exp_decay",
+            "VLLM_ASCEND_SPARSE_PREFIX_CACHE_NUM_CHECKPOINTS": "2",
+            "VLLM_ASCEND_SPARSE_PREFIX_CACHE_LAPLACE_ALPHA": "0",
+        }):
+            runtime = self.make_scheduler(speculative_tokens=3)
+        for position in (512, 1536):
+            runtime.tracker.observe(position)
+        runtime.tracker.solve()
+        request = Data(
+            num_prompt_tokens=1800, block_hashes=[b"a", b"b", b"c"], has_encoder_inputs=False,
+        )
+        runtime.set_request_overlap(request, 0)
+        output = Data(
+            scheduled_new_reqs=[Data(req_id="req", num_computed_tokens=0)],
+            scheduled_cached_reqs=Data(req_ids=[], num_computed_tokens=[], resumed_req_ids=set()),
+            num_scheduled_tokens={},
+            scheduled_spec_decode_tokens={},
+        )
+        captured = []
+        for start in (0, 512, 1536):
+            if start:
+                output.scheduled_new_reqs = []
+                output.scheduled_cached_reqs.req_ids = ["req"]
+                output.scheduled_cached_reqs.num_computed_tokens = [start]
+            output.num_scheduled_tokens["req"] = runtime.limit_prefill(request, start, 1800 - start)
+            plan = runtime.make_plan(output, {"req": request})
+            if plan is not None:
+                self.assertFalse(plan.refresh_on_restore)
+                self.assertEqual(plan.shared_captures, set())
+                captured.append(plan.captures["req"][1])
+                runtime.finish_captures(plan)
+        self.assertEqual(captured, [512, 1536])
+        self.assertEqual(runtime.new_prompt_tokens, 1800)
+        self.assertEqual(runtime.tracker.n_obs, 3)
 
     def test_mamba_allocation_accounts_for_private_source(self):
         null = object()
@@ -371,9 +411,13 @@ class TestRuntime(TestCase):
                 copied = deepcopy(scheduler_output)
                 self._prepare_inputs(copied, [512])
                 order.append("native align copy")
+                self.execute_model_state = object()
 
             def _prepare_inputs(self, scheduler_output, scheduled_tokens):
                 order.append("input prep")
+
+            def sample_tokens(self):
+                order.append("native sample")
 
         runtime = self.make_scheduler(speculative_tokens=3)
         key = (0, b"shared")
@@ -387,16 +431,31 @@ class TestRuntime(TestCase):
             order.append("restore")
 
         runner = Runner()
+
+        def capture(captured_plan, scheduled_tokens, *, defer):
+            self.assertTrue(defer)
+            runner._sparse_pc_worker.capture_directory = plan.directory
+            order.append("capture")
+
+        def finish_captures():
+            runner._sparse_pc_worker.capture_directory = None
+            order.append("publish")
+
         runner._sparse_pc_worker = Data(
             restore=restore,
-            capture=lambda captured_plan, scheduled_tokens: order.append("capture"),
+            capture=capture,
+            capture_directory=None,
+            finish_captures=finish_captures,
         )
         with patch.dict(
             modules, {"vllm_ascend.worker.model_runner_v1": Data(NPUModelRunner=Runner)}
         ):
             _patch_model_runner()
         runner.execute_model(Data(sparse_pc_plan=plan, num_scheduled_tokens={"req": 512}))
-        self.assertEqual(order, ["input prep", "restore", "native align copy", "capture"])
+        runner.sample_tokens()
+        self.assertEqual(
+            order, ["input prep", "restore", "native align copy", "capture", "native sample", "publish"],
+        )
 
     def test_mtp_does_not_publish_a_corrected_optimistic_boundary(self):
         worker = fake_capture_worker(16, 0, 8)
@@ -411,19 +470,26 @@ class TestRuntime(TestCase):
     def test_worker_waits_for_pinned_copies_before_publishing(self):
         runtime = self.make_scheduler()
         key = (0, b"prefix")
+        other_key = (0, b"other prefix")
+        evicted_key = (0, b"old prefix")
         worker = fake_capture_worker(16, 0, 8)
+        worker.cache.put(evicted_key, snapshot(512, 8))
+        runtime.directory.workers[evicted_key] = 1
         worker.pinned_copies = True
         worker.runner = Data(
-            requests={"req": Data(num_computed_tokens=0)},
-            mamba_state_idx={"req": 0},
+            requests={req: Data(num_computed_tokens=0) for req in ("req", "other")},
+            mamba_state_idx={"req": 0, "other": 0},
             device="npu:0",
         )
         worker.state_blocks = lambda req_id, position: [({}, [2], 0), ({}, [3], 0)]
-        plan = CheckpointPlan({"req": (key, 512)}, {}, runtime.directory, 16)
+        plan = CheckpointPlan(
+            {"req": (key, 512), "other": (other_key, 512)}, {}, runtime.directory, 16,
+        )
         order = []
 
         def synchronize():
             self.assertNotIn(key, runtime.directory.workers)
+            self.assertNotIn(other_key, runtime.directory.workers)
             order.append("wait")
 
         def capture(_caches, _block_ids, _index, _copy_funcs, *, device, pinned):
@@ -432,14 +498,21 @@ class TestRuntime(TestCase):
             order.append("copy")
             return {len(order): Tensor(4)}, {}
 
-        fake_torch = Data(npu=Data(current_stream=lambda device: Data(synchronize=synchronize)))
+        event = Data(record=lambda stream: order.append("record"), synchronize=synchronize)
+        fake_torch = Data(npu=Data(Event=lambda: event, current_stream=lambda device: object()))
         with (
             patch.dict(modules, {"torch": fake_torch}),
             patch("vllm_ascend_sparse_pc.runtime.capture_checkpoint_state", side_effect=capture),
         ):
-            worker.capture(plan, {"req": 512})
-        self.assertEqual(order, ["copy", "copy", "wait"])
-        self.assertEqual(runtime.directory.workers[key], 1)
+            worker.capture(plan, {"req": 512, "other": 512}, defer=True)
+            self.assertNotIn(key, runtime.directory.workers)
+            self.assertNotIn(evicted_key, runtime.directory.workers)
+            self.assertEqual(worker.capture_batch_bytes, 16)
+            self.assertEqual(worker.cache.gdn_used, 0)
+            worker.finish_captures()
+        self.assertEqual(order, ["copy", "copy", "copy", "copy", "record", "wait"])
+        self.assertEqual(dict(runtime.directory.workers), {key: 1, other_key: 1})
+        self.assertEqual(worker.cache.gdn_used, 16)
 
     def test_worker_skips_device_copy_when_only_shared_checkpoints_would_fit(self):
         runtime = self.make_scheduler()

@@ -312,18 +312,35 @@ def _patch_model_runner() -> None:
 
     original_execute = NPUModelRunner.execute_model
     original_prepare = NPUModelRunner._prepare_inputs
+    original_sample = NPUModelRunner.sample_tokens
 
     @wraps(original_execute)
     def execute(self, scheduler_output, *args, **kwargs):
         plan = getattr(scheduler_output, "sparse_pc_plan", None)
+        worker = getattr(self, "_sparse_pc_worker", None)
+        if worker is not None and worker.capture_directory is not None:
+            worker.finish_captures()
         if plan is None:
             return original_execute(self, scheduler_output, *args, **kwargs)
-        if not hasattr(self, "_sparse_pc_worker"):
-            self._sparse_pc_worker = SparseCacheWorker(self, plan.budget)
+        if worker is None:
+            self._sparse_pc_worker = worker = SparseCacheWorker(self, plan.budget)
         result = original_execute(self, scheduler_output, *args, **kwargs)
         if plan.captures:
-            self._sparse_pc_worker.capture(plan, scheduler_output.num_scheduled_tokens)
+            worker.capture(
+                plan, scheduler_output.num_scheduled_tokens,
+                defer=result is None and self.execute_model_state is not None,
+            )
         return result
+
+    @wraps(original_sample)
+    def sample(self, *args, **kwargs):
+        worker = getattr(self, "_sparse_pc_worker", None)
+        if worker is None or worker.capture_directory is None:
+            return original_sample(self, *args, **kwargs)
+        try:
+            return original_sample(self, *args, **kwargs)
+        finally:
+            worker.finish_captures()
 
     @wraps(original_prepare)
     def prepare(self, scheduler_output, *args, **kwargs):
@@ -337,6 +354,7 @@ def _patch_model_runner() -> None:
 
     NPUModelRunner.execute_model = execute
     NPUModelRunner._prepare_inputs = prepare
+    NPUModelRunner.sample_tokens = sample
 
 
 def apply() -> None:
